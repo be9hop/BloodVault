@@ -1,5 +1,5 @@
-/// Explicit, read-only MCP access to a single vault. Tool arguments are
-/// matched against the index and never passed to filesystem operations.
+/// MCP reads one explicit vault. Proposal mode can queue work for the
+/// local user, but the server has no approve, reject or apply operation.
 namespace vault.agent
 
 @derive(std.Json)
@@ -20,13 +20,24 @@ priv struct Match { path: str, line: u64, text: str }
 @derive(std.Json)
 priv struct Matches { items: Vec<Match> = [], truncated: bool = false }
 
-priv fn tool(name: str, description: str, schema: str) -> mcp.Tool fails { mcp.Error } {
-    let hints = mcp.Tool.Annotations { read_only_hint: .Some(true), destructive_hint: .Some(false), open_world_hint: .Some(false) }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Change { action: str, path: str, text: str, before: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Ticket { id: str }
+
+@derive(std.Json)
+priv struct Status { id: str, status: str }
+
+priv fn tool(name: str, description: str, schema: str, readonly: bool = true) -> mcp.Tool fails { mcp.Error } {
+    let hints = mcp.Tool.Annotations { read_only_hint: .Some(readonly), destructive_hint: .Some(false), open_world_hint: .Some(false) }
     mcp.Tool.new(name.clone(), description.clone(), mcp.Schema.parse(schema)?).with_annotations(hints)
 }
 
-priv fn catalog() -> mcp.Catalog fails { mcp.Error } {
-    mcp.Catalog.new(tools: [
+priv fn catalog(proposals: bool) -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = [
         tool("search_notes", "Search note names, text and tags. Returns paths and matching lines.",
             r#"{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":512}},"required":["query"],"additionalProperties":false}"#)?,
         tool("read_note", "Read an exact vault-relative .md path. Optionally specify a heading or ^block.",
@@ -35,7 +46,14 @@ priv fn catalog() -> mcp.Catalog fails { mcp.Error } {
             r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"#)?,
         tool("get_tasks", "List open Markdown tasks with paths and line numbers.",
             r#"{"type":"object","properties":{},"additionalProperties":false}"#)?
-    ])?
+    ]
+    if proposals {
+        tools.push(tool("propose_change", "Queue one change for human review in BloodVault. Never applies it. Create in Inbox, append verbatim, or replace one exact unique before passage. Use LF, up to 4096 UTF-8 bytes per text field.",
+            r#"{"type":"object","properties":{"action":{"type":"string","enum":["create","append","replace"]},"path":{"type":"string"},"before":{"type":"string"},"text":{"type":"string"}},"required":["action","path","text"],"additionalProperties":false}"#, false)?)
+        tools.push(tool("proposal_status", "Check the outcome of one proposal by its returned string ID.",
+            r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#)?)
+    }
+    mcp.Catalog.new(tools: move tools)?
 }
 
 priv fn exact(ix: vault.index.Index, path: str) -> Option<u32> {
@@ -102,25 +120,41 @@ priv fn lookup(ix: vault.index.Index, call: mcp.Tool.Call) -> mcp.Tool.Result {
 
 /// Re-read between requests so external edits are visible even without a GUI.
 /// Stop serving a path if the original directory has been replaced.
-priv fn handle(root: str, identity: std.sys.FileId, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn handle(root: str, identity: std.sys.FileId, history: str, client: str, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let info = std.sys.Fs.stat(root) catch { _ => return .error("Vault unavailable") }
     if info.kind != .Dir || info.file_id() != .Some(identity) { return .error("Vault folder changed. Restart the server") }
+    if !history.is_empty() && call.name == "proposal_status" {
+        let args = call.decode<Ticket>() catch { _ => return .error("Expected a proposal ID") }
+        let dir = vault.approvals.location(history, root) catch { _ => return .error("Activity unavailable") }
+        let r = vault.approvals.read(dir, args.id) catch { _ => return .error("Proposal not found") }
+        return mcp.Tool.Result.text(std.json.encode(Status { id: args.id.clone(), status: r.status.clone() }))
+    }
     let got = vault.disk.load(root) catch { _ => return .error("Could not read this vault") }
+    if !history.is_empty() && call.name == "propose_change" {
+        let args = call.decode<Change>() catch { _ => return .error("Expected action, path, text and optional before") }
+        match vault.approvals.submit(history, root, got.index, client, args.action, args.path, args.before, args.text) {
+            .Ok(id) => return mcp.Tool.Result.text(std.json.encode(Status { id: move id, status: "pending" }))
+            .Err(why) => return .error(why)
+        }
+    }
     lookup(got.index, call)
 }
 
-pub fn serve(folder: str, version: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn serve(folder: str, version: str, history: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     try {
         let root = vault.work.tidy(std.sys.Fs.resolve(folder)?)
         let info = std.sys.Fs.stat(root)?
         if info.kind != .Dir || info.file_id().is_none() { std.sys.Stdio.eprintln("Expected an existing vault directory"); return 1 }
         let identity = info.file_id() ?? return 1
-        let session = mcp.Session.new(mcp.Session.Config.new("bloodvault", version.clone()), catalog()?)?
+        if !history.is_empty() { let _ = vault.approvals.location(history, root)? }
+        let source = "MCP"
+        let session = mcp.Session.new(mcp.Session.Config.new("bloodvault", version.clone()), catalog(!history.is_empty())?)?
         let runner = mcp.stdio.Runner.new()
         while runner.next(mut session)? is .Some(event) {
             match move event {
+                .Initialized { version: _, client } => source = client.name.clone()
                 .CallTool(call) => {
-                    let out = handle(root, identity, call)
+                    let out = handle(root, identity, history, source, call)
                     let _ = session.reply_tool(call.id, move out)
                 }
                 _ => ()
@@ -128,7 +162,7 @@ pub fn serve(folder: str, version: str) -> u8 needs { std.sys.Fs, std.sys.Clock,
         }
         0
     } catch {
-        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Could not open the specified vault"); 1 }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Could not open the vault or find state storage outside it"); 1 }
         mcp.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
         mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
     }

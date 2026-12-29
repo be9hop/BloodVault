@@ -177,7 +177,7 @@ History keeps up to 20 unencrypted snapshots per vault and note path. On macOS t
 
 ## Local agent access
 
-The optional MCP server uses standard input and output. It starts only with `--mcp` and an explicit vault directory. It runs independently of the desktop app and opens no listening port.
+The optional MCP server uses standard input and output. It requires an explicit vault directory and either `--mcp` for read-only access or `--mcp-propose` for reviewed changes. It runs independently of the desktop app and opens no listening port.
 
 For a Mac installation in your user Applications folder, use the following command and arguments in an MCP client. Substitute your own absolute paths.
 
@@ -201,7 +201,35 @@ Choose a vault you are comfortable sharing with the connected client and its AI 
 | `get_backlinks` | `path` | Notes linking to that exact path |
 | `get_tasks` | None | Open Markdown checkboxes |
 
-All tools are read-only. Each call rebuilds the index from saved files to pick up external edits. Listing results include up to 40 entries with one-based line numbers and excerpts of up to 512 bytes. Reads are limited to 64 KiB per selection. Use a heading or block for larger notes. Test the protocol against a disposable vault with `python3 tools/test_mcp.py dist/BloodVault.app/Contents/MacOS/BloodVault`.
+These four tools are read-only. Each read rebuilds the index from saved files to pick up external edits. Listing results include up to 40 entries with one-based line numbers and excerpts of up to 512 bytes. Reads are limited to 64 KiB per selection. Use a heading or block for larger notes. Test the protocol against a disposable vault with `python3 tools/test_mcp.py dist/BloodVault.app/Contents/MacOS/BloodVault`.
+
+### Review proposed changes
+
+Leave `--mcp` in place for read-only access. To let an agent submit changes for review, use `--mcp-propose` with the same explicit vault folder. The desktop app and MCP process must use the same local user state directory. No agent gets an approval tool.
+
+The additional `propose_change` tool accepts one operation per request.
+
+| Action | Path | Text |
+| --- | --- | --- |
+| `create` | New file directly under `Inbox/`, such as `Inbox/Reading list.md` | Initial Markdown |
+| `append` | Exact existing Markdown path | Literal addition, including any desired leading newline |
+| `replace` | Exact existing Markdown path | Replacement for the separately supplied `before` passage, which must occur exactly once |
+
+For example, an agent can propose this edit to a saved note.
+
+```json
+{"action":"replace","path":"Meetings/Plan.md","before":"Draft agenda","text":"Review agenda"}
+```
+
+Use nonblank UTF-8 text and LF line endings. Each text field is limited to 4096 bytes. Paths must be visible, vault-relative Markdown paths without symlinks. The queue accepts up to 50 pending requests per vault. There are no delete, move or bulk approval operations.
+
+1. Open the same vault in BloodVault. Click **Review AI** in the status bar or use **Review AI proposals** in the command palette (`Cmd+P` on Mac).
+2. Check the destination, operation and exact text. Minus and plus lines show removals and additions. Quoted strings use JSON escapes such as `\n` for a newline. Page through longer changes to reach **Approve and apply**. **Later** or Escape keeps the request pending. **Reject** closes it without changing the note.
+3. Open **AI activity log** in the palette to browse proposals and outcomes, newest submissions first. The client name is supplied by the client. It is not authenticated.
+
+The tool returns a string `id` and `pending` status. The client can call `proposal_status` with that ID. Unsaved edits in the reviewing window block approval. If the saved note has changed, the request ends in `conflict` and the agent must propose a fresh edit. BloodVault snapshots existing notes before applying edits. Check the note and its history if the log shows `failed`, `invalid` or a persistent `applying` state after an interruption. BloodVault never automatically replays an approval.
+
+The log covers queued changes and their outcomes. Reads and invalid submissions are not logged. Pending requests include the proposed text and any passage to replace. After a decision, the local receipt retains metadata including the path, client, times and outcome. Receipts have no automatic expiry. On Mac these unencrypted files live under `~/.local/state/BloodVault/approvals` by default, separate from note history. This workflow governs the BloodVault MCP tools only. An agent with direct filesystem access can still edit files independently.
 
 ## Other platforms
 

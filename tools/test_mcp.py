@@ -1,5 +1,6 @@
 """Exercise the bundled stdio server using a disposable Markdown vault."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -7,7 +8,7 @@ import tempfile
 import threading
 
 
-def verify(binary, base):
+def verify(binary, base, proposals):
     vault = base / "Notes With Spaces"
     vault.mkdir()
     note = vault / "Home.md"
@@ -18,13 +19,16 @@ def verify(binary, base):
     (base / "outside.md").write_text("private")
     (vault / "alias.md").symlink_to(base / "outside.md")
     (vault / "large.md").write_text("x" * 70000)
-    proc = subprocess.Popen([binary, "--mcp", vault], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    mode = "--mcp-propose" if proposals else "--mcp"
+    state = base / "local-state"
+    proc = subprocess.Popen([binary, mode, vault], env=dict(os.environ, HOME=str(base),
+                            XDG_STATE_HOME=str(state), LOCALAPPDATA=str(state)), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             text=True, encoding="utf8")
     timeout = threading.Timer(30, proc.kill)
     timeout.start()
     serial = 0
 
-    def request(method, params, notify=False):
+    def request(method, params, notify=False, refused=False):
         nonlocal serial
         serial += 1
         packet = {"jsonrpc": "2.0", "method": method, "params": params}
@@ -34,7 +38,11 @@ def verify(binary, base):
         proc.stdin.flush()
         if not notify:
             reply = json.loads(proc.stdout.readline())
-            assert reply.get("id") == serial and "result" in reply, reply
+            assert reply.get("id") == serial, reply
+            if refused:
+                assert "error" in reply or reply.get("result", {}).get("isError"), reply
+                return
+            assert "result" in reply, reply
             return reply["result"]
 
     def call(name, error=False, **args):
@@ -47,8 +55,45 @@ def verify(binary, base):
                                "clientInfo": {"name": "local-test", "version": "1"}})
         request("notifications/initialized", {}, notify=True)
         tools = request("tools/list", {})["tools"]
-        assert {t["name"] for t in tools} == {"read_note", "search_notes", "get_tasks", "get_backlinks"}
-        assert all(t["annotations"]["readOnlyHint"] for t in tools)
+        names = {"read_note", "search_notes", "get_tasks", "get_backlinks"}
+        if proposals:
+            names |= {"propose_change", "proposal_status"}
+        assert {t["name"] for t in tools} == names
+        for t in tools:
+            assert t["annotations"]["readOnlyHint"] == (t["name"] != "propose_change")
+        # A client can try to call an unadvertised tool directly.
+        for forbidden in ["approve_change", "write_note", "reject_change"]:
+            request("tools/call", {"name": forbidden, "arguments": {}}, refused=True)
+        if proposals:
+            def submit(action="append", path="Home.md", text="proposed", **kwargs):
+                return call("propose_change", action=action, path=path, text=text, **kwargs)
+
+            original = note.read_bytes()
+            for path in ["../outside.md", "alias.md", ".hidden/secret.md", "HOME.md", "missing.md"]:
+                submit(path=path, error=True)
+            submit(action="delete", error=True)
+            submit(action="create", path="Work/New.md", error=True)
+            submit(action="replace", before="apricot trees", error=True)
+            submit(action="replace", before="- [", error=True)
+            submit(text="a" * 4097, error=True)
+            submit(text=" \n", error=True)
+            submit(text="\u202efake", error=True)
+            submit(action="append", before="unused", error=True)
+            assert not state.exists()
+            for args in [{}, {"action":"replace","before":"apricots","text":"cherries"},
+                         {"action":"create","path":"Inbox/New.md","text":"# New\nこんにちは"}]:
+                pending = json.loads(submit(**args))
+                assert pending["status"] == "pending" and pending["id"].isdigit()
+                assert json.loads(call("proposal_status", id=pending["id"])) == pending
+            call("proposal_status", id="../outside", error=True)
+            assert note.read_bytes() == original and not (vault / "Inbox").exists()
+            queue = list(state.glob("BloodVault/approvals/*/pending/*.json"))
+            assert len(queue) == 3
+            assert all(json.loads(f.read_text())["client"] == "local-test" for f in queue)
+        else:
+            request("tools/call", {"name": "propose_change", "arguments": {
+                "path": "Home.md", "action": "append", "text": "unapproved"}}, refused=True)
+            assert not state.exists() and "unapproved" not in note.read_text()
         assert call("read_note", path="Home.md") == note.read_text()
         excerpt = call("read_note", path="Plan.md", section="Start")
         assert "café" in excerpt and "finish" not in excerpt
@@ -76,6 +121,7 @@ def verify(binary, base):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as tmp:
-        verify(Path(sys.argv[1]).resolve(), Path(tmp))
+    for proposals in [False, True]:
+        with tempfile.TemporaryDirectory() as tmp:
+            verify(Path(sys.argv[1]).resolve(), Path(tmp), proposals)
     print("MCP checks passed")

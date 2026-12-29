@@ -1,0 +1,48 @@
+namespace vault.work
+
+pub fn pending(mut s: vault.app.State) -> bool needs { std.sys.Fs } {
+    let dir = vault.approvals.location(s.history, s.root) catch { _ => return false }
+    let waiting = vault.approvals.ids(dir, false) catch { _ => return false }
+    if waiting.len() == s.pending { return false }
+    s.pending = waiting.len()
+    true
+}
+
+priv fn proposals(mut s: vault.app.State, log: bool, offset: u64) needs { std.sys.Fs } {
+    try {
+        let dir = vault.approvals.location(s.history, s.root)?
+        let ids = vault.approvals.ids(dir, log)?
+        if !log { s.pending = ids.len() }
+        if offset >= ids.len() {
+            s.dialog = .None
+            s.say(if log { "No AI activity yet" } else { "No pending AI proposals" })
+            return
+        }
+        let r = vault.approvals.read(dir, "${ids[offset]}")?
+        if !log && r.status != "pending" { s.say("Already reviewed. Open proposals again"); return }
+        s.dialog = .Proposal(vault.approvals.panel(dir, r, log, offset, ids.len()))
+    } catch { _ => { s.dialog = .None; s.say("Could not read AI activity for this vault", true) } }
+}
+
+priv fn decide(mut s: vault.app.State, dir: str, r: vault.approvals.Request, approve: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if s.loading { return }
+    if approve {
+        for tab in s.tabs {
+            if tab.dirty && vault.scan.fold(tab.path) == vault.scan.fold(r.path) {
+                s.say("Save or discard your edits first. The proposal is still pending", true)
+                return
+            }
+        }
+    }
+    let status = vault.approvals.decide(s.history, s.root, dir, r, approve) catch {
+        _ => { s.say("Could not confirm the decision. Check AI activity and the note", true); s.jobs.push(.Refresh); return }
+    }
+    let _ = pending(mut s)
+    if status == "applied" {
+        let d = vault.disk.open(s.root, r.path) catch { _ => { s.jobs.push(.Refresh); return } }
+        learn(mut s, r.path, d.text)
+        if s.tab_of(r.path) is .Some(i) && !s.tabs[i].dirty { s.tabs[i].take(move d) }
+        s.say("Applied AI proposal to ${r.path}")
+    } else if status == "rejected" { s.say("Rejected AI proposal for ${r.path}") }
+    else { s.say("AI proposal $status. Check the note and request a fresh proposal", true) }
+}

@@ -254,6 +254,8 @@ priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64, mut q: Q
         }
         .Save { path, expected } => { let _ = save(mut s, path, expected, false) }
         .History { path, offset } => history(mut s, path, offset)
+        .Proposals { log, offset } => proposals(mut s, log, offset)
+        .Decide { dir, request, approve } => decide(mut s, dir, request, approve)
         .Restore { path, id, expected, snapshot } => restore_version(mut s, path, id, expected, snapshot)
         .Autosave(path) => if s.tab_of(path) is .Some(i) && s.tabs[i].dirty { let _ = save(mut s, path, .None, true) }
         .CloseSaved(path) => if s.tab_of(path) is .Some(i) {

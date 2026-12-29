@@ -1,0 +1,236 @@
+/// The server can enqueue a change and read its status. The window alone
+/// decides. A receipt is both an audit record and an exclusive claim.
+namespace vault.approvals
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Request {
+    pub id: str
+    pub client: str
+    pub action: str
+    pub path: str
+    pub before: str
+    pub text: str
+    pub stamp: u64
+    pub line: u64
+    pub submitted: str
+    pub decided: str = ""
+    pub status: str = "pending"
+}
+
+priv fn time() -> str needs { std.sys.Clock } {
+    let now = std.time.utc(std.sys.Clock.wall())
+    vault.daily.stamp("YYYY-MM-DD HH:mm:ss [UTC]", now) ?? ""
+}
+
+/// Bind a queue to the canonical folder and its filesystem identity. Refuse
+/// state stored inside the vault, including through an existing symlink.
+pub fn location(history: str, root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if history.is_empty() || root.is_empty() { fail std.sys.io(.Invalid, root) }
+    let base = std.path.parent(history) ?? fail std.sys.io(.Invalid, history)
+    let real = std.sys.Fs.resolve(root)?
+    let info = std.sys.Fs.stat(root)?
+    let identity = info.file_id() ?? fail std.sys.io(.Invalid, root)
+    if info.kind != .Dir { fail std.sys.io(.Invalid, root) }
+    let key = "$real/${identity.dev}/${identity.high}/${identity.low}"
+    let dir = "$base/approvals/${std.hash.xxh64(key, 0)}"
+    let probe = dir.clone()
+    while !std.sys.Fs.exists(probe)? {
+        probe = std.path.parent(probe) ?? fail std.sys.io(.Invalid, dir)
+    }
+    if std.sys.Fs.stat(probe)?.kind != .Dir || vault.path.contains(real, std.sys.Fs.resolve(probe)?) || vault.path.contains(real, dir) {
+        fail std.sys.io(.Denied, dir)
+    }
+    dir
+}
+
+priv fn valid_id(id: str) -> bool {
+    let n = std.num.parse_u64(id) ?? return false
+    id == "$n"
+}
+
+pub fn ids(dir: str, log: bool) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let list: Vec<u64> = []
+    if !std.sys.Fs.exists(dir)? { return list }
+    if std.sys.Fs.exists("$dir/pending")? {
+        if std.sys.Fs.stat("$dir/pending")?.kind != .Dir { fail std.sys.io(.Invalid, dir) }
+        for e in std.sys.Fs.list("$dir/pending")? {
+            if e.kind != .File || !e.name.ends_with(".json") { continue }
+            let id = std.num.parse_u64(e.name[0..e.name.len() - 5]) ?? continue
+            if e.name == "$id.json" && !std.sys.Fs.exists("$dir/$id.json")? { list.push(id) }
+        }
+    }
+    if log {
+        for e in std.sys.Fs.list(dir)? {
+            if e.kind != .File || !e.name.ends_with(".json") { continue }
+            let id = std.num.parse_u64(e.name[0..e.name.len() - 5]) ?? continue
+            if e.name == "$id.json" { list.push(id) }
+        }
+    }
+    list.sort_by { a,b => b.cmp(a) }
+    list
+}
+
+pub fn read(dir: str, id: str) -> Request needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !valid_id(id) { fail std.sys.io(.Invalid, dir) }
+    let done = std.sys.Fs.exists("$dir/$id.json")?
+    if !done && std.sys.Fs.stat("$dir/pending")?.kind != .Dir { fail std.sys.io(.Invalid, dir) }
+    let file = if done { "$dir/$id.json" } else { "$dir/pending/$id.json" }
+    let data = std.sys.Fs.read_regular_bounded(file, 65536)?
+    if !std.bytes.is_valid_utf8(data.view_of()) { fail std.sys.io(.Invalid, file) }
+    let r: Request = std.json.decode(std.text.from_utf8_lossy(data.view_of())) catch { _ => fail std.sys.io(.Invalid, file) }
+    if r.id != id || done == (r.status == "pending") { fail std.sys.io(.Invalid, file) }
+    r
+}
+
+priv fn exclusive(file: str, r: Request) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(file) ?? fail std.sys.io(.Invalid, file)
+    vault.disk.publish_new(parent, file, std.json.encode(r))?
+}
+
+priv fn safe(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b < 32 && b != '\n' && b != '\t') || b == 127 { return false }
+    }
+    // Directional overrides can disguise the destination or the diff.
+    for mark in ["\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}", "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}"] {
+        if text.contains(mark) { return false }
+    }
+    true
+}
+
+priv fn valid(action: str, path: str, before: str, text: str) -> bool {
+    if path.len() > 512 || vault.path.clean(path) != .Some(path.clone()) || !vault.path.is_markdown(path) || !safe(path) { return false }
+    for part in path.split("/") { if vault.path.is_ignored_dir(part) { return false } }
+    if text.trim().is_empty() || text.len() > 4096 || before.len() > 4096 || !safe(text) || !safe(before) { return false }
+    match action {
+        "create" => before.is_empty() && vault.path.folder(path) == "Inbox"
+        "append" => before.is_empty()
+        "replace" => !before.trim().is_empty() && before != text
+        _ => false
+    }
+}
+
+/// Require a unique literal match, including overlapping occurrences.
+priv fn position(action: str, body: str, before: str) -> Option<u64> {
+    if action == "append" { return .Some(body.len()) }
+    let at = body.find(before) ?? return .None
+    if std.bytes.find(body, at + 1, body.len(), before) < body.len() { return .None }
+    .Some(at)
+}
+
+pub fn submit(history: str, root: str, ix: vault.index.Index, client: str, action: str, path: str, before: str, text: str) -> std.Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    if !valid(action, path, before, text) { return .Err("Use a visible Markdown path, nonempty text up to 4096 bytes and LF line endings. Create only in Inbox") }
+    let stamp: u64 = 0
+    let line: u64 = 1
+    if action == "create" {
+        if ix.find_path(path).is_some() || !vault.disk.inbox_available(root, path) { return .Err("Inbox destination unavailable") }
+    } else {
+        let id = ix.find_path(path) ?? return .Err("Note not found")
+        if ix.notes[id.to_u64()].path != path { return .Err("Use the exact note path") }
+        let d = vault.disk.watched(root, path) ?? return .Err("Note unavailable")
+        if d.read_only || d.text.contains("\r") { return .Err("Expected a UTF-8 note with consistent line endings") }
+        let at = position(action, d.text, before) ?? return .Err("The passage must occur exactly once")
+        line += std.bytes.count_byte(d.text[0..at], '\n')
+        stamp = d.stamp
+    }
+    let name = if safe(client) && client.len() <= 64 && !client.contains("\n") && !client.contains("\t") { client.clone() } else { "MCP" }
+    try {
+        let dir = location(history, root)?
+        if ids(dir, false)?.len() >= 50 { return .Err("Review pending proposals first") }
+        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "")?
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+        if !std.sys.Fs.exists("$dir/pending")? { std.sys.Fs.create_dir_mode("$dir/pending", 0o700)? }
+        let id = "${std.sys.Clock.wall().ns}"
+        if !valid_id(id) || std.sys.Fs.exists("$dir/$id.json")? { return .Err("Retry this request") }
+        let r = Request { id: id.clone(), client: move name, action: action.clone(), path: path.clone(), before: before.clone(), text: text.clone(), stamp, line, submitted: time() }
+        exclusive("$dir/pending/$id.json", r)?
+        .Ok(id)
+    } catch { std.sys.IoError { .. } => .Err("Could not store proposal outside the vault") }
+}
+
+priv fn apply(history: str, root: str, dir: str, r: Request) -> str needs { std.sys.Fs } {
+    if !valid(r.action, r.path, r.before, r.text) { return "invalid" }
+    if r.action == "create" {
+        if !vault.disk.inbox_available(root, r.path) { return "conflict" }
+        if vault.disk.create_inbox(root, r.path, r.text, dir) is .Done(_) { return "applied" }
+        return "failed"
+    }
+    if std.sys.Fs.exists(history) catch { _ => return "failed" } {
+        let real = std.sys.Fs.resolve(history) catch { _ => return "failed" }
+        let vault_root = std.sys.Fs.resolve(root) catch { _ => return "failed" }
+        if vault.path.contains(vault_root, real) { return "failed" }
+    }
+    let d = vault.disk.watched(root, r.path) ?? return "conflict"
+    if d.stamp != r.stamp || d.read_only { return "conflict" }
+    let at = position(r.action, d.text, r.before) ?? return "conflict"
+    d.text = "${d.text[0..at]}${r.text}${d.text[at + r.before.len()..d.text.len()]}"
+    match vault.disk.save(root, r.path, d, false, true, history) {
+        .Done(_) => "applied"
+        .Conflict => "conflict"
+        .Failed(_) => "failed"
+    }
+}
+
+/// Compare the exact request shown to the user, then claim it once before
+/// touching the note. A crash leaves an explicit unresolved outcome.
+pub fn decide(history: str, root: str, shown_dir: str, r: Request, approve: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = location(history, root)?
+    if dir != shown_dir || r.status != "pending" || read(dir, r.id)? != r { fail std.sys.io(.Invalid, dir) }
+    let receipt = r.clone()
+    receipt.before = ""
+    receipt.text = ""
+    receipt.stamp = 0
+    receipt.decided = time()
+    receipt.status = if approve { "applying" } else { "rejected" }
+    let file = "$dir/${r.id}.json"
+    exclusive(file, receipt)?
+    std.sys.Fs.remove("$dir/pending/${r.id}.json")?
+    if approve {
+        receipt.status = apply(history, root, dir, r)
+        std.sys.Fs.write_durable(file, std.bytes.of_str(std.json.encode(receipt)), .Ordered)?
+    }
+    receipt.status.clone()
+}
+
+pub const ROWS: u64 = 7
+pub struct Panel {
+    pub dir: str
+    pub request: Request
+    pub log: bool
+    pub offset: u64
+    pub count: u64
+    pub rows: Vec<str> = []
+    pub page: u64 = 0
+}
+
+pub fn Panel.last(p: Panel) -> bool { (p.page + 1) * ROWS >= p.rows.len() }
+
+/// Quote newlines and tabs so no part of a replacement disappears at
+/// a line boundary. A continuation always retains its +/- marker.
+priv fn lines(mut rows: Vec<str>, prefix: str, value: str) {
+    let escaped = std.json.encode(value)
+    let at: u64 = 0
+    while at < escaped.len() {
+        let stop = std.text.floor_char_boundary(escaped, std.num.min(at + 60, escaped.len()))
+        rows.push("$prefix${escaped[at..stop]}")
+        at = stop
+    }
+}
+
+pub fn panel(dir: str, r: Request, log: bool, offset: u64, count: u64) -> Panel {
+    let p = Panel { dir: dir.clone(), request: r.clone(), log, offset, count }
+    lines(mut p.rows, "Path    ", r.path)
+    lines(mut p.rows, "Client  ", r.client)
+    if log {
+        p.rows.push("Request ${r.id}")
+        p.rows.push("Queued  ${r.submitted}")
+        if !r.decided.is_empty() { p.rows.push("Decision  ${r.decided}") }
+        if r.status == "applying" { p.rows.push("Unconfirmed. Check the file before retrying.") }
+    } else {
+        if !r.before.is_empty() { lines(mut p.rows, "- ", r.before) }
+        lines(mut p.rows, "+ ", r.text)
+    }
+    p
+}

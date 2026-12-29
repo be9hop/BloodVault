@@ -1106,3 +1106,133 @@ test "Mac capture and appearance commands preserve the active editor" {
         assert !s.system_theme && s.light
     }
 }
+
+test "AI proposals only apply once after human review with history and a redacted receipt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = "${tmp.path()}/Notes"
+        let s = start(root)?
+        s.history = "${tmp.path()}/history"
+        let original = get(root, "Home.md")?
+        let dir = vault.approvals.location(s.history, root)?
+        assert vault.approvals.submit(s.history, root, s.ix, "client", "replace", "Home.md", "first", "café") is .Ok(_)
+        assert vault.work.pending(mut s) && s.pending == 1
+        send(mut s, .Proposals { log: false, offset: 0 })
+        assert s.dialog is .Proposal(_)
+        send(mut s, .Escape)
+        assert get(root, "Home.md")? == original
+        send(mut s, .Proposals { log: true, offset: 0 })
+        send(mut s, .Answer(.Approve))
+        assert get(root, "Home.md")? == original
+        send(mut s, .Proposals { log: false, offset: 0 })
+        let ids = vault.approvals.ids(dir, false)?
+        let r = vault.approvals.read(dir, "${ids[0]}")?
+        assert r.line == 5 && r.text == "café" && r.submitted.ends_with("UTC")
+        send(mut s, .Answer(.Approve))
+        assert get(root, "Home.md")? == original.replace("first", "café")
+        assert s.tabs[0].buf.text.contains("café") && !s.tabs[0].dirty && s.pending == 0
+        let history = vault.history.folder(s.history, root, "Home.md")
+        assert vault.history.read(history, 1)?.text == original
+        assert vault.approvals.ids(dir, false)?.is_empty()
+        let receipt = vault.approvals.read(dir, r.id)?
+        assert receipt.status == "applied" && receipt.before.is_empty() && receipt.text.is_empty()
+        assert !receipt.decided.is_empty() && !std.sys.Fs.exists("$dir/pending/${r.id}.json")?
+        assert (try { vault.approvals.decide(s.history, root, dir, r, true)? }).ok().is_none()
+    }
+}
+
+test "AI approval refuses dirty tabs, stale disks and altered requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = "${tmp.path()}/Notes"
+        let s = start(root)?
+        s.history = "${tmp.path()}/history"
+        let dir = vault.approvals.location(s.history, root)?
+        assert vault.approvals.submit(s.history, root, s.ix, "client", "append", "Home.md", "", "\nnew") is .Ok(_)
+        send(mut s, .SetMode(.Write))
+        send(mut s, .Edit(.Insert("draft")))
+        send(mut s, .Proposals { log: false, offset: 0 })
+        send(mut s, .Answer(.Approve))
+        assert s.tabs[0].dirty && !get(root, "Home.md")?.contains("new")
+        let ids = vault.approvals.ids(dir, false)?
+        assert ids.len() == 1
+        let r = vault.approvals.read(dir, "${ids[0]}")?
+        let altered = r.clone()
+        altered.text = "swapped"
+        assert (try { vault.approvals.decide(s.history, root, dir, altered, true)? }).ok().is_none()
+        send(mut s, .Save)
+        send(mut s, .Proposals { log: false, offset: 0 })
+        put(root, "Home.md", "changed again")?
+        send(mut s, .Answer(.Approve))
+        assert get(root, "Home.md")? == "changed again"
+        assert vault.approvals.read(dir, r.id)?.status == "conflict"
+    }
+}
+
+test "new AI notes require full review and never overwrite an occupied destination" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = "${tmp.path()}/Notes"
+        let s = start(root)?
+        s.history = "${tmp.path()}/history"
+        let dir = vault.approvals.location(s.history, root)?
+        let path = "Inbox/Test.md"
+        let text = "🌳".repeat(250)
+        assert vault.approvals.submit(s.history, root, s.ix, "client", "create", path, "", text) is .Ok(_)
+        assert !std.sys.Fs.exists("$root/Inbox")?
+        send(mut s, .Proposals { log: false, offset: 0 })
+        send(mut s, .Answer(.Approve))
+        assert !std.sys.Fs.exists("$root/Inbox")?
+        send(mut s, .Proposals { log: false, offset: 0 })
+        for _ in 0..5 { send(mut s, .ProposalPage(true)) }
+        send(mut s, .Answer(.Approve))
+        assert get(root, path)? == text && s.ix.find_path(path).is_some()
+        assert vault.approvals.submit(s.history, root, s.ix, "client", "create", path, "", text) is .Err(_)
+        assert vault.approvals.submit(s.history, root, s.ix, "client", "create", "Inbox/B.md", "", "draft") is .Ok(_)
+        send(mut s, .Proposals { log: false, offset: 0 })
+        put(root, "Inbox/B.md", "mine")?
+        send(mut s, .Answer(.Approve))
+        assert get(root, "Inbox/B.md")? == "mine"
+        assert vault.approvals.submit(s.history, root, s.ix, "client", "append", "crlf.md", "", "three\n") is .Ok(_)
+        send(mut s, .Proposals { log: false, offset: 0 })
+        send(mut s, .Answer(.Approve))
+        assert get(root, "crlf.md")? == "one\r\ntwo\r\nthree\r\n"
+        assert vault.approvals.ids(dir, true)?.len() == 3
+    }
+}
+
+test "agent proposals refuse linked destinations and a replaced vault" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        let root = "$base/Notes"
+        let s = start(root)?
+        s.history = "$base/history"
+        assert (try { vault.approvals.location("$root/state/history", root)? }).ok().is_none()
+        assert vault.approvals.submit(s.history, root, s.ix, "test", "create", "Inbox/N.md", "", "new") is .Ok(_)
+        send(mut s, .Proposals { log: false, offset: 0 })
+        if !std.os.windows() {
+            std.sys.Fs.make_dir_all("$base/Outside")?
+            std.sys.Fs.symlink("$base/Outside", "$root/Inbox")?
+            send(mut s, .Answer(.Approve))
+            assert !std.sys.Fs.exists("$base/Outside/N.md")?
+            assert vault.approvals.submit(s.history, root, s.ix, "test", "append", "work/Plan.md", "", "new") is .Ok(_)
+            send(mut s, .Proposals { log: false, offset: 0 })
+            std.sys.Fs.rename("$root/work", "$base/Real")?
+            std.sys.Fs.symlink("$base/Real", "$root/work")?
+            send(mut s, .Answer(.Approve))
+            assert !get(base, "Real/Plan.md")?.ends_with("new")
+        }
+        assert vault.approvals.submit(s.history, root, s.ix, "test", "append", "Home.md", "", "new") is .Ok(_)
+        send(mut s, .Proposals { log: false, offset: 0 })
+        let body = get(root, "Home.md")?
+        std.sys.Fs.rename(root, "$base/Previous")?
+        put(root, "Home.md", body)?
+        send(mut s, .Answer(.Approve))
+        assert get(root, "Home.md")? == body
+    }
+}

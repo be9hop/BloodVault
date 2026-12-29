@@ -57,7 +57,7 @@ pub enum Op {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Choice { Save, Discard, Cancel, Overwrite, Reload, Delete }
+pub enum Choice { Save, Discard, Cancel, Overwrite, Reload, Delete, Approve, Reject }
 
 @derive(Eq, Show)
 pub enum Msg {
@@ -80,6 +80,8 @@ pub enum Msg {
     ToggleMode
     Save
     History { offset: u64 }
+    Proposals { log: bool, offset: u64 }
+    ProposalPage { next: bool }
     ToggleSide
     ToggleInfo
     ShowSide { side: Side }
@@ -164,6 +166,8 @@ pub enum Job {
     Read { path: str, fresh: bool, line: Option<u32>, visit: bool, part: str }
     Save { path: str, expected: Option<u64> }
     History { path: str, offset: u64 }
+    Proposals { log: bool, offset: u64 }
+    Decide { dir: str, request: vault.approvals.Request, approve: bool }
     Restore { path: str, id: u64, expected: u64, snapshot: u64 }
     /// A save nobody asked for: it says nothing, and never opens a dialog.
     Autosave { path: str }
@@ -205,6 +209,7 @@ pub enum Dialog {
     /// `path` changed on disk since it was opened.
     Conflict { review: Review }
     History { review: Review }
+    Proposal { panel: vault.approvals.Panel }
     /// Asking before `path` goes to the trash.
     Delete { path: str }
     DeleteFolder { path: str }
@@ -312,6 +317,7 @@ pub struct State {
     pub sel: u64 = 0
     pub find: Option<Find> = .None
     pub dialog: Dialog = .None
+    pub pending: u64 = 0
     pub note: str = ""
     pub note_bad: bool = false
     pub drag: bool = false
@@ -674,6 +680,7 @@ pub fn State.loaded(mut s: State, root: str, move got: vault.disk.Loaded) {
     }
     s.palette = .None
     s.suggest = .None
+    s.pending = 0
     s.root = root.clone()
     s.tabs.clear()
     s.places.clear()
@@ -1284,6 +1291,15 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             let i = s.active
             if s.tabs[i].dirty { s.jobs.push(.Save { path: s.tabs[i].path.clone(), expected: .None }) }
         }
+        .Proposals { log, offset } => if !s.loading && !s.root.is_empty() {
+            s.jobs.push(.Proposals { log, offset })
+        }
+        .ProposalPage(next) => if s.dialog is .Proposal(p) {
+            let panel = p.clone()
+            if next && !panel.last() { panel.page += 1 }
+            if !next && panel.page > 0 { panel.page -= 1 }
+            s.dialog = .Proposal(move panel)
+        }
         .History(offset) => if !s.tabs.is_empty() {
             s.jobs.push(.History { path: s.active_path(), offset })
         }
@@ -1518,6 +1534,8 @@ priv fn State.app_commands(s: State) -> Vec<(str, str, str)> {
         ("new-tab", "Open a note in a new tab", "Ctrl+T"),
         ("new", "New note", "Ctrl+N"),
         ("new-folder", "New folder", "Ctrl+Shift+N"),
+        ("proposals", "Review AI proposals", ""),
+        ("activity", "AI activity log", ""),
         ("today", "Open today's note", "Ctrl+D"),
         ("tasks", "Show the tasks of the vault", "Ctrl+Shift+L"),
         ("graph", "Show the graph", "Ctrl+G"),
@@ -1570,6 +1588,8 @@ priv fn command_msg(id: str) -> Msg {
         "delete" => .Delete
         "save" => .Save
         "history" => .History(0)
+        "proposals" => .Proposals { log: false, offset: 0 }
+        "activity" => .Proposals { log: true, offset: 0 }
         "close" => .CloseActive
         "reopen" => .Reopen
         "capture" => .QuickCapture
@@ -1860,6 +1880,9 @@ priv fn State.answer(mut s: State, choice: Choice) {
         .Conflict(r) => {
             if choice == .Overwrite { s.jobs.push(.Save { path: r.path.clone(), expected: .Some(r.right_stamp) }) }
             else if choice == .Reload { s.jobs.push(.Reload { path: r.path.clone(), expected: r.right_stamp }) }
+        }
+        .Proposal(p) => if !p.log && (choice == .Reject || (choice == .Approve && p.last())) {
+            s.jobs.push(.Decide { dir: p.dir.clone(), request: p.request.clone(), approve: choice == .Approve })
         }
         .History(r) => if choice == .Save {
             s.jobs.push(.Restore { path: r.path.clone(), id: r.id, expected: r.left_stamp, snapshot: r.right_stamp })

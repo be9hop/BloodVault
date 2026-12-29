@@ -483,3 +483,47 @@ test "the command palette opens history and Escape dismisses the comparison with
         assert d.s.dialog is .None && d.s.tabs[0].buf.text.starts_with("- [ ]")
     }
 }
+
+test "AI review and activity are reachable from the palette and rejection leaves the note alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = open("${tmp.path()}/Notes")?
+        d.s.history = "${tmp.path()}/history"
+        assert vault.approvals.submit(d.s.history, d.s.root, d.s.ix, "test", "append", "Home.md", "", "\nnew") is .Ok(_)
+        press(mut d, .Char('p'), CTRL)
+        write(mut d, "review ai")
+        press(mut d, .Enter)
+        assert d.s.dialog is .Proposal(_)
+        press(mut d, .Escape)
+        assert d.s.dialog is .None && d.s.pending == 1
+        press(mut d, .Char('p'), CTRL)
+        write(mut d, "review ai")
+        press(mut d, .Enter)
+        let buttons = ui.key("root").child("dialog").child("card").child("decision")
+        let reject = d.w.rect_of(buttons.child("reject")) ?? ui.Rect.zero()
+        assert reject.w > 0.0 && reject.h > 0.0
+        click(mut d, reject.x + reject.w / 2.0, reject.y + reject.h / 2.0)
+        assert d.s.pending == 0 && d.s.dialog is .None
+        press(mut d, .Char('p'), CTRL)
+        write(mut d, "activity log")
+        press(mut d, .Enter)
+        if d.s.dialog is .Proposal(p) {
+            assert p.log && p.request.status == "rejected" && p.request.text.is_empty()
+        } else { std.r#test.fail_msg("missing activity") }
+        assert !std.sys.Fs.read_text("${d.s.root}/Home.md")?.contains("new")
+        assert d.w.rect_of(buttons.child("approve")).is_none()
+        press(mut d, .Escape)
+        assert vault.approvals.submit(d.s.history, d.s.root, d.s.ix, "test", "append", "Home.md", "", "\naccepted") is .Ok(_)
+        assert vault.work.pending(mut d.s)
+        settle(mut d)
+        let badge = d.w.rect_of(ui.key("root").child("frame").child("status").child("pending")) ?? ui.Rect.zero()
+        assert badge.w > 0.0
+        click(mut d, badge.x + badge.w / 2.0, badge.y + badge.h / 2.0)
+        let approve = d.w.rect_of(buttons.child("approve")) ?? ui.Rect.zero()
+        assert approve.w > 0.0
+        click(mut d, approve.x + approve.w / 2.0, approve.y + approve.h / 2.0)
+        assert d.s.pending == 0 && d.s.dialog is .None
+        assert std.sys.Fs.read_text("${d.s.root}/Home.md")?.ends_with("\naccepted")
+    }
+}

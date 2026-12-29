@@ -12,6 +12,10 @@ test "only a folder or nothing opens the window" {
 }
 
 test "agent access requires one explicit folder and never defaults to the last vault" {
+    assert parse(["--mcp-propose"]) is .Wrong { .. }
+    assert parse(["--mcp-propose", " "]) is .Wrong { .. }
+    assert parse(["--mcp-propose", "A", "B"]) is .Wrong { .. }
+    assert parse(["--mcp-propose", "A"]) == .Proposals { folder: "A" }
     assert parse(["--mcp"]) is .Wrong { why: _ }
     assert parse(["--mcp", ""]) is .Wrong { why: _ }
     assert parse(["--mcp", "A", "B"]) is .Wrong { why: _ }

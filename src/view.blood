@@ -1498,6 +1498,13 @@ priv fn status(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
         let font = ui.Font.sized(12.0, 0)
         let x: f32 = 16.0
         if !s.root.is_empty() {
+            if s.pending > 0 {
+                let label = "Review AI (${s.pending})"
+                let w = v.measure_text(label, font) + 28.0
+                let style = v.style(ui.Style { font: ui.Font.aligned(12.0, 1, .Center), color: .Some(rgb(th.link)), ..press(th, 6.0) })
+                v.button_box("pending", label, fixed(w), fixed(h), style, .Proposals { log: false, offset: 0 })
+                x += w
+            }
             let parts: Vec<str> = ["${grouped(s.ix.len())} notes"]
             parts.push(if s.loading { "Reading\u{2026}" } else { "Indexed in ${ms(s.index_ms)}" })
             if s.search_ms is .Some(t) { parts.push("Search ${ms(t)}") }
@@ -1717,9 +1724,9 @@ priv fn zoom(th: Look, s: vault.app.State, slot: u64, mut v: ui.View<vault.app.M
 
 priv fn dialog(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
     let back = scrim(mut v)
-    let compare = s.dialog is .Conflict(_) || s.dialog is .History(_)
+    let compare = s.dialog is .Conflict(_) || s.dialog is .History(_) || s.dialog is .Proposal(_)
     let width: f32 = if compare { std.num.min(s.w - 48.0, 920.0) } else { 460.0 }
-    let top = if compare { std.num.max(12.0, (s.h - 340.0) / 2.0) } else { 150.0 }
+    let top = if s.dialog is .Proposal(_) { std.num.max(10.0, (s.h - 364.0) / 2.0) } else if compare { std.num.max(12.0, (s.h - 340.0) / 2.0) } else { 150.0 }
     v.col("dialog", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { top }, style: back }) { mut v =>
         let style = card(th, mut v)
         v.col("card", ui.Box { w: fixed(width), h: .Hug, gap: 14.0, pad: ui.Insets.all(22.0), style }) { mut v =>
@@ -1758,6 +1765,7 @@ priv fn dialog(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
                     comparison(th, mut v, r, width - 44.0, "Your edits", "On disk")
                     buttons(th, mut v, "Keep my edits", .Answer(.Overwrite), .Some("Use disk version"), .Answer(.Reload))
                 }
+                .Proposal(p) => proposal_card(th, mut v, p, width - 44.0)
                 .History(r) => {
                     v.text("head", "Note history  ·  ${r.when}", head)
                     comparison(th, mut v, r, width - 44.0, "Current", "Earlier version")
@@ -1819,6 +1827,46 @@ priv fn comparison(th: Look, mut v: ui.View<vault.app.Msg>, r: vault.app.Review,
                     let shown = fit(mut v, lines[i], w - 32.0, 12.0, vault.page.MONO)
                     put(mut v, shown, 12.0, 44.0 + i.to_f32() * 21.0, w - 24.0, 12.0, vault.page.MONO, if i == 0 { th.link } else { th.text })
                 }
+            }
+        }
+    }
+}
+
+priv fn proposal_card(th: Look, mut v: ui.View<vault.app.Msg>, p: vault.approvals.Panel, width: f32) {
+    let r = p.request
+    let head = v.style(ui.Style { overlay: true, font: ui.Font.sized(16.0, 2), color: .Some(rgb(th.text)) })
+    let text = v.style(ui.Style { overlay: true, font: ui.Font.sized(13.0, 0), color: .Some(rgb(th.soft)) })
+    let title = if p.log { "AI activity log" } else { "Review AI proposal" }
+    v.text("head", "$title   ·   ${p.offset + 1} of ${p.count}   ·   ${r.action}   ·   ${r.status}", head)
+    v.text("details", "Line ${r.line}   ·   ${r.submitted}   ·   Client name is self-reported", text)
+    let paper = v.style(ui.Style { bg: .Some(rgb(th.code_back)), radius: 8.0, clip_children: true })
+    let start = p.page * vault.approvals.ROWS
+    let stop = std.num.min(start + vault.approvals.ROWS, p.rows.len())
+    v.row("diff", ui.Box { w: .Fill, h: fixed(158.0), style: paper }) { mut v =>
+        for i in start..stop {
+            let line = p.rows[i]
+            let color = if line.starts_with("- ") { th.red } else if line.starts_with("+ ") { th.link } else { th.text }
+            put(mut v, line, 12.0, 18.0 + (i - start).to_f32() * 20.0, width - 24.0, 12.0, vault.page.MONO, color)
+        }
+    }
+    let font = ui.Font.aligned(13.0, 1, .Center)
+    let nav = v.style(ui.Style { overlay: true, font, color: .Some(rgb(th.text)), ..press(th, 7.0, .Some(rgb(th.raised))) })
+    v.row("browse", ui.Box { w: .Fill, h: fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
+        if p.offset > 0 { v.button_box("newer", "Newer", fixed(76.0), fixed(30.0), nav, .Proposals { log: p.log, offset: p.offset - 1 }) }
+        if p.offset + 1 < p.count { v.button_box("older", "Older", fixed(76.0), fixed(30.0), nav, .Proposals { log: p.log, offset: p.offset + 1 }) }
+        if p.page > 0 { v.button_box("prev", "Prev page", fixed(92.0), fixed(30.0), nav, .ProposalPage(false)) }
+        let pages = (p.rows.len() + vault.approvals.ROWS - 1) / vault.approvals.ROWS
+        if pages > 1 { v.text("page", "Page ${p.page + 1} of $pages", text) }
+        if !p.last() { v.button_box("next", "Next page", fixed(92.0), fixed(30.0), nav, .ProposalPage(true)) }
+        if pages == 1 && !p.log { v.text("key", "− Removed    + Added    ·    Quoted text uses JSON escapes", text) }
+    }
+    v.row("decision", ui.Box { w: .Fill, h: fixed(34.0), gap: 8.0, justify: .End }) { mut v =>
+        v.button_box("close", if p.log { "Close" } else { "Later" }, fixed(80.0), fixed(34.0), nav, .Answer(.Cancel))
+        if !p.log {
+            v.button_box("reject", "Reject", fixed(84.0), fixed(34.0), nav, .Answer(.Reject))
+            if p.last() {
+                let yes = v.style(ui.Style { overlay: true, font, color: .Some(rgb(th.back)), ..press(th, 7.0, .Some(rgb(th.link))) })
+                v.button_box("approve", "Approve and apply", fixed(158.0), fixed(34.0), yes, .Answer(.Approve))
             }
         }
     }
