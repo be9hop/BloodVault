@@ -1,0 +1,135 @@
+/// Explicit, read-only MCP access to a single vault. Tool arguments are
+/// matched against the index and never passed to filesystem operations.
+namespace vault.agent
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Query { query: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Note { path: str, section: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Reference { path: str }
+
+@derive(std.Json)
+priv struct Match { path: str, line: u64, text: str }
+
+@derive(std.Json)
+priv struct Matches { items: Vec<Match> = [], truncated: bool = false }
+
+priv fn tool(name: str, description: str, schema: str) -> mcp.Tool fails { mcp.Error } {
+    let hints = mcp.Tool.Annotations { read_only_hint: .Some(true), destructive_hint: .Some(false), open_world_hint: .Some(false) }
+    mcp.Tool.new(name.clone(), description.clone(), mcp.Schema.parse(schema)?).with_annotations(hints)
+}
+
+priv fn catalog() -> mcp.Catalog fails { mcp.Error } {
+    mcp.Catalog.new(tools: [
+        tool("search_notes", "Search note names, text and tags. Returns paths and matching lines.",
+            r#"{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":512}},"required":["query"],"additionalProperties":false}"#)?,
+        tool("read_note", "Read an exact vault-relative .md path. Optionally specify a heading or ^block.",
+            r#"{"type":"object","properties":{"path":{"type":"string"},"section":{"type":"string"}},"required":["path"],"additionalProperties":false}"#)?,
+        tool("get_backlinks", "List notes linking to an exact vault-relative .md path.",
+            r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"#)?,
+        tool("get_tasks", "List open Markdown tasks with paths and line numbers.",
+            r#"{"type":"object","properties":{},"additionalProperties":false}"#)?
+    ])?
+}
+
+priv fn exact(ix: vault.index.Index, path: str) -> Option<u32> {
+    let id = ix.find_path(path)?
+    if ix.notes[id.to_u64()].path != path { return .None }
+    .Some(id)
+}
+
+priv fn add(mut out: Matches, path: str, line: u32, text: str) -> bool {
+    if out.items.len() >= 40 { out.truncated = true; return false }
+    let stop = std.text.floor_char_boundary(text, std.num.min(text.len(), 512))
+    out.items.push(Match { path: path.clone(), line: line.to_u64() + 1, text: text[0..stop].clone() })
+    true
+}
+
+priv fn lookup(ix: vault.index.Index, call: mcp.Tool.Call) -> mcp.Tool.Result {
+    let out = Matches {}
+    match call.name {
+        "search_notes" => {
+            let args = call.decode<Query>() catch { _ => return .error("Expected a search query") }
+            if args.query.trim().is_empty() || args.query.len() > 512 { return .error("Use 1 to 512 bytes of search text") }
+            let hits = vault.search.run(ix, args.query)
+            for h in hits.hits {
+                let n = ix.notes[h.note.to_u64()]
+                if !add(mut out, n.path, h.line, vault.index.line_at(n.text, h.line)) { break }
+            }
+        }
+        "read_note" => {
+            let args = call.decode<Note>() catch { _ => return .error("Expected path and optional section") }
+            let id = exact(ix, args.path) ?? return .error("Note not found in this vault")
+            let text = ix.notes[id.to_u64()].text
+            let section = args.section ?? ""
+            let start: u64 = 0
+            let end = text.len()
+            if !section.is_empty() {
+                let span = vault.refs.locate(text, section) ?? return .error("Section not found")
+                start = span.start
+                end = span.end
+            }
+            if end - start > 65536 { return .error("This selection exceeds 64 KiB. Request a smaller section") }
+            return mcp.Tool.Result.text(text[start..end].clone())
+        }
+        "get_backlinks" => {
+            let args = call.decode<Reference>() catch { _ => return .error("Expected a path") }
+            let id = exact(ix, args.path) ?? return .error("Note not found in this vault")
+            for link in ix.backlinks(id) {
+                let n = ix.notes[link.note.to_u64()]
+                if !add(mut out, n.path, link.line, vault.index.line_at(n.text, link.line)) { break }
+            }
+        }
+        "get_tasks" => {
+            if call.arguments_raw != "{}" { return .error("This tool takes no arguments") }
+            for n in ix.notes {
+                for item in vault.tasks.of(n.text) {
+                    if !item.done && !add(mut out, n.path, item.line, item.text) { break }
+                }
+                if out.truncated { break }
+            }
+        }
+        _ => return .error("Unknown tool")
+    }
+    mcp.Tool.Result.text(std.json.encode(out))
+}
+
+/// Re-read between requests so external edits are visible even without a GUI.
+/// Stop serving a path if the original directory has been replaced.
+priv fn handle(root: str, identity: std.sys.FileId, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let info = std.sys.Fs.stat(root) catch { _ => return .error("Vault unavailable") }
+    if info.kind != .Dir || info.file_id() != .Some(identity) { return .error("Vault folder changed. Restart the server") }
+    let got = vault.disk.load(root) catch { _ => return .error("Could not read this vault") }
+    lookup(got.index, call)
+}
+
+pub fn serve(folder: str, version: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        let root = vault.work.tidy(std.sys.Fs.resolve(folder)?)
+        let info = std.sys.Fs.stat(root)?
+        if info.kind != .Dir || info.file_id().is_none() { std.sys.Stdio.eprintln("Expected an existing vault directory"); return 1 }
+        let identity = info.file_id() ?? return 1
+        let session = mcp.Session.new(mcp.Session.Config.new("bloodvault", version.clone()), catalog()?)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let out = handle(root, identity, call)
+                    let _ = session.reply_tool(call.id, move out)
+                }
+                _ => ()
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Could not open the specified vault"); 1 }
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
+    }
+}

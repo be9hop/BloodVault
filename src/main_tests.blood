@@ -10,3 +10,10 @@ test "only a folder or nothing opens the window" {
     assert parse(["--benhc", "v"]) is .Wrong { why: _ }
     assert parse(["a", "b"]) is .Wrong { why: _ }
 }
+
+test "agent access requires one explicit folder and never defaults to the last vault" {
+    assert parse(["--mcp"]) is .Wrong { why: _ }
+    assert parse(["--mcp", ""]) is .Wrong { why: _ }
+    assert parse(["--mcp", "A", "B"]) is .Wrong { why: _ }
+    assert parse(["--mcp", "A"]) == .Serve { folder: "A" }
+}

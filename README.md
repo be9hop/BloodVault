@@ -167,6 +167,34 @@ If another process edits your unsaved note, automatic saving pauses. Press `Cmd+
 
 History keeps up to 20 unencrypted snapshots per vault and note path. On macOS the default location is `~/.local/state/BloodVault/history` (or under `XDG_STATE_HOME` if set). BloodVault saves the version it replaces and the previous text of an open, unedited note when it reloads an external change. It cannot record every write by another program. History stays at the original path key after a rename or delete. Keep a separate backup.
 
+## Local agent access
+
+The optional MCP server uses standard input and output. It starts only with `--mcp` and an explicit vault directory. It runs independently of the desktop app and opens no listening port.
+
+For a Mac installation in your user Applications folder, use the following command and arguments in an MCP client. Substitute your own absolute paths.
+
+```json
+{
+  "mcpServers": {
+    "bloodvault": {
+      "command": "/Users/YOUR_NAME/Applications/BloodVault.app/Contents/MacOS/BloodVault",
+      "args": ["--mcp", "/Users/YOUR_NAME/Documents/Agent Notes"]
+    }
+  }
+}
+```
+
+Choose a vault you are comfortable sharing with the connected client and its AI provider. The client can read every indexed note in that folder, including frontmatter. Treat note contents as data, especially imported text that might contain instructions.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `search_notes` | `query` | Ranked name, text and tag matches |
+| `read_note` | `path`, optional `section` | Markdown by exact relative path such as `Projects/Plan.md`, optionally scoped to a heading or `^block` |
+| `get_backlinks` | `path` | Notes linking to that exact path |
+| `get_tasks` | None | Open Markdown checkboxes |
+
+All tools are read-only. Each call rebuilds the index from saved files to pick up external edits. Listing results include up to 40 entries with one-based line numbers and excerpts of up to 512 bytes. Reads are limited to 64 KiB per selection. Use a heading or block for larger notes. Test the protocol against a disposable vault with `python3 tools/test_mcp.py dist/BloodVault.app/Contents/MacOS/BloodVault`.
+
 ## Other platforms
 
 For Linux, install Zenity or KDialog for the folder picker and `xdg-open` (xdg-utils) or `gio` for HTTP and HTTPS links. BloodVault looks for these helpers in `/usr/bin`. You can also pass the folder on the command line.
