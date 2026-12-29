@@ -89,7 +89,7 @@ def agent_checks(call, vault, state, base, binary, env):
     assert page["items"][0]["kind"] == "handoff" and page["items"][0]["text"].endswith("tests.")
     assert context(project="demo", offset=1)["items"][0]["key"] == "database"
     assert context(project="other")["total"] == 1 and context()["total"] == 3
-    records = [json.loads(f.read_text()) for f in state.glob("BloodVault/approvals/*/*.json")]
+    records = [json.loads(f.read_text()) for f in state.glob("BloodVault/approvals/*/[0-9]*.json")]
     assert len(records) == 6 and all(r["action"] == "remember" and r["status"] == "applied" for r in records)
     assert all(not r["text"] and not r["before"] for r in records)
     path.write_text(path.read_text() + "Manual edits\n")
@@ -452,6 +452,8 @@ def coordination_checks(binary, base):
                      dict(action="handoff", note="Try", target=ids[owner])]:
             owner("update_task", key="ship", revision=task["revision"], error=True, **opts)
         note = 'Imported 5 invoices\nNext batch "B" 📝'
+        owner("update_task", key="ship", action="progress", revision=task["revision"],
+              note='{"password":"synthetic-value"}', error=True)
         progress = owner("update_task", key="ship", action="progress", revision=task["revision"],
                          note=note, lease_seconds=1800)["task"]
         assert progress["work"]["expires_at"] > task["work"]["expires_at"]
@@ -477,7 +479,7 @@ def coordination_checks(binary, base):
         assert "- [x] Deliver invoices" in a("read_note", path=done["path"])
         a("claim_task", key="ship", error=True)
         assert list(state.rglob("*.snap"))
-        records = [json.loads(f.read_text()) for f in state.glob("BloodVault/approvals/*/*.json")]
+        records = [json.loads(f.read_text()) for f in state.glob("BloodVault/approvals/*/[0-9]*.json")]
         assert len(records) == 7 and all(r["status"] == "applied" for r in records)
         assert {r["action"] for r in records} >= {"task-claim", "task-progress", "task-handoff", "task-complete"}
         assert all(not r["text"] and not r["before"] for r in records)
@@ -564,7 +566,7 @@ def verify(binary, base, mode):
         if automatic:
             assert "project_context" in init["instructions"] and "remember" in init["instructions"]
             names |= {"project_context", "remember", "start_session", "end_session",
-                      "backup_status", "maintain_memories", "restore_memory", "task_board", "claim_task", "update_task",
+                      "memory_health", "backup_status", "maintain_memories", "restore_memory", "task_board", "claim_task", "update_task",
                       "consolidate_memories", "supersede_memory"}
         if proposals:
             names |= {"propose_change", "proposal_status"}
@@ -582,7 +584,7 @@ def verify(binary, base, mode):
             ranking_checks(call, binary, vault, base, env, state)
             maintenance_checks(call, binary, vault, base, env)
         else:
-            for name in ["backup_status", "maintain_memories", "restore_memory", "task_board", "claim_task", "update_task", "start_session", "end_session", "consolidate_memories", "supersede_memory"]:
+            for name in ["memory_health", "backup_status", "maintain_memories", "restore_memory", "task_board", "claim_task", "update_task", "start_session", "end_session", "consolidate_memories", "supersede_memory"]:
                 request("tools/call", {"name": name, "arguments": {"project": "shop"}}, refused=True)
             request("tools/call", {"name":"remember", "arguments":{
                 "project":"demo", "key":"test", "kind":"fact", "text":"Denied"}}, refused=True)
@@ -659,7 +661,7 @@ def verify(binary, base, mode):
         vault.mkdir()
         (vault / "Home.md").write_text("different vault")
         if automatic:
-            for name in ["backup_status", "maintain_memories", "restore_memory", "task_board", "claim_task", "update_task", "start_session", "end_session", "consolidate_memories"]:
+            for name in ["memory_health", "backup_status", "maintain_memories", "restore_memory", "task_board", "claim_task", "update_task", "start_session", "end_session", "consolidate_memories"]:
                 call(name, project="shop", error=True)
         call("read_note", error=True, path="Home.md")
         call("recall_memories", query="Home", error=True)

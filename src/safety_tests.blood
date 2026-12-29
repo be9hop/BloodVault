@@ -1,0 +1,31 @@
+namespace vault.safety
+
+test "credential checks recognize common token and assignment forms without blocking ordinary task names" {
+    for value in ["API_Key = example123", "Password: abcdef", "{\"client_secret\":\"example123\"}",
+        "Authorization: Bearer abcdefghijklmnop", "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "test github_pat_123456789abcdefghijk", "sk-abcdefghijklmnop", "xoxb-abcdefghijklmnop"] {
+        assert sensitive(value)
+    }
+    for value in ["task-abcdefghijklmnop", "Café and keys", "Change your password tomorrow", "token: 23", "Password hashing"] {
+        assert !sensitive(value)
+    }
+}
+
+test "write reservations share a bounded rolling window across projects" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        for i in 0..12 { assert reserve(dir, "same", "shop")? }
+        assert !reserve(dir, "same", "shop")?
+        for i in 0..48 { assert reserve(dir, "shop/$i", "shop")? }
+        assert !reserve(dir, "extra", "shop")?
+        for i in 0..60 { assert reserve(dir, "other/$i", "other")? }
+        assert !reserve(dir, "extra", "third")?
+        let expired: Vec<Attempt> = [Attempt { at: 1, path: 0, project: 0 }]
+        std.sys.Fs.write("$dir/write-budget.json", std.bytes.of_str(std.json.encode(expired)))?
+        assert reserve(dir, "extra", "third")?
+        std.sys.Fs.write("$dir/write-budget.json", std.bytes.of_str("bad"))?
+        assert (try { reserve(dir, "extra", "third")? }).ok().is_none()
+    }
+}

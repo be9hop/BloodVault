@@ -1,0 +1,51 @@
+namespace vault.agent
+
+/// Set only by the launching process. Use the same allowlist for tool
+/// discovery and dispatch, including clients calling unadvertised tools.
+priv struct Access { project: str = "", read_only: bool = false }
+
+priv fn allowed(access: Access, name: str) -> bool {
+    if access.project.is_empty() { return true }
+    match name {
+        "search_notes" | "read_note" | "get_backlinks" | "get_tasks" | "recall_memories" |
+        "project_context" | "task_board" | "start_session" | "memory_health" => true
+        "claim_task" | "update_task" | "end_session" | "remember" | "consolidate_memories" |
+        "supersede_memory" | "maintain_memories" | "restore_memory" => !access.read_only
+        _ => false
+    }
+}
+
+/// Build links and ranks only over verified documents from this project.
+/// A project tag on an ordinary note grants no access.
+priv fn project_index(history: str, root: str, project: str) -> vault.index.Index needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = vault.approvals.location(history, root)?
+    let rows: Vec<Entry> = []
+    let _ = collect(root, dir, ContextQuery { project: project.clone(), include_done: true }, mut rows)?
+    let notes: Vec<vault.index.Note> = []
+    for row in rows {
+        let d = vault.disk.watched(root, row.path) ?? continue
+        if !d.crlf && !d.bom && !d.read_only && entry(dir, row.path, d.text) is .Some(e) && e.revision == row.revision {
+            notes.push(vault.index.Note.new(row.path, d.text.clone()))
+        }
+    }
+    vault.index.build(move notes, [])
+}
+
+@derive(std.Json)
+priv struct Integrity { project: str, active: u64, archived: u64, skipped: u64 }
+
+priv fn integrity(history: str, root: str, project: str) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    if !slug(project) { return .error("Expected one project") }
+    try {
+        let dir = vault.approvals.location(history, root)?
+        let rows: Vec<Entry> = []
+        let skipped = collect(root, dir, ContextQuery { project: project.clone(), include_done: true }, mut rows)?
+        let active = rows.len()
+        let _ = collect(root, dir, ContextQuery { project: project.clone(), archived_only: true }, mut rows)?
+        mcp.Tool.Result.text(std.json.encode(Integrity { project: project.clone(), active, archived: rows.len() - active, skipped }))
+    } catch { _ => .error("Could not verify project memory") }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HealthQuery { project: str }

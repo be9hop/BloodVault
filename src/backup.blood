@@ -9,10 +9,13 @@ pub fn backup_info(folder: str, history: str) -> u8 needs { std.sys.Fs, std.sys.
     try {
         let root = vault.work.tidy(std.sys.Fs.resolve(folder)?)
         let dir = vault.approvals.location(history, root)?
+        if std.sys.Fs.exists("$dir/inflight")? { return 1 }
         let versions = std.path.parent(vault.history.folder(history, root, "")) ?? return 1
+        // Verify saved revisions independently of evolving agent visibility
+        // rules. The helper receives revision IDs only, never the note bodies.
         let rows: Vec<Entry> = []
-        let skipped = collect(root, dir, ContextQuery { include_done: true }, mut rows)?
-        let _ = collect(root, dir, ContextQuery { archived_only: true }, mut rows)?
+        let skipped = collect(root, dir, ContextQuery { include_done: true }, mut rows, true)?
+        let _ = collect(root, dir, ContextQuery { archived_only: true }, mut rows, true)?
         let ids: Vec<str> = []
         for e in rows { ids.push(e.revision.clone()) }
         ids.sort_by { a,b => a.cmp(b) }

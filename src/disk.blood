@@ -83,6 +83,8 @@ priv enum Delta { Same { id: u64 }, Changed { note: vault.index.Note }, Skipped 
 
 priv fn compare_note(root: str, rel: str, ix: vault.index.Index) -> Delta needs { std.sys.Fs } {
     let text = read_text(root, rel) ?? return .Skipped
+    if vault.safety.sensitive(rel) { return .Skipped }
+    if vault.safety.sensitive(text) { text = "[REDACTED]" }
     if ix.find_path(rel) is .Some(id) {
         let old = ix.notes[id.to_u64()]
         if old.path == rel && old.text == text { return .Same(id.to_u64()) }

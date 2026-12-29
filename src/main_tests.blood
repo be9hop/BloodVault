@@ -47,3 +47,12 @@ test "backup location inspection always needs an explicit vault" {
     assert parse(["--backup-info", " "]) is .Wrong { .. }
     assert parse(["--backup-info", "a", "b"]) is .Wrong { .. }
 }
+
+test "project MCP access requires a portable project and an explicit vault" {
+    assert parse(["--mcp-project", "/notes", "shop"]) == .Project { folder: "/notes", project: "shop", read_only: false }
+    assert parse(["--mcp-project", "/notes", "shop", "--read-only"]) == .Project { folder: "/notes", project: "shop", read_only: true }
+    assert parse(["--mcp-project"]) is .Wrong { .. }
+    assert parse(["--mcp-project", " ", "shop"]) is .Wrong { .. }
+    assert parse(["--mcp-project", "/notes", "../shop"]) is .Wrong { .. }
+    assert parse(["--mcp-project", "/notes", "shop", "--admin"]) is .Wrong { .. }
+}

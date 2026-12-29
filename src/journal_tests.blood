@@ -1,0 +1,38 @@
+namespace vault.approvals
+
+test "recover an approved append without applying it twice or trusting external changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = "${tmp.path()}/vault"
+        std.sys.Fs.make_dir_all(root)?
+        let dir = location("${tmp.path()}/history", root)?
+        prepare(dir)?
+        std.sys.Fs.make_dir_all("$dir/pending")?
+        let body = "hello\r\nworld\r\n"
+        let file = "$root/Note.md"
+        std.sys.Fs.write(file, std.bytes.of_str(body))?
+        let r = Request { id: "1", client: "fixture", action: "append", path: "Note.md", text: "", before: "",
+            line: 2, submitted: "", status: "applying", stamp: std.hash.xxh64(body, 0) }
+        let pending = r.clone()
+        pending.status = "pending"
+        pending.text = "world\n"
+        exclusive("$dir/pending/1.json", pending)?
+        std.sys.Fs.write("$dir/inflight", std.bytes.of_str("1"))?
+        resume(root, dir)?
+        assert read(dir, "1")?.status == "pending"
+        begin(dir, r)?
+        resume(root, dir)?
+        resume(root, dir)?
+        assert read(dir, "1")?.status == "applied"
+        assert !std.sys.Fs.exists("$dir/pending/1.json")?
+        assert std.sys.Fs.read_text(file)? == body
+        r.id = "2"
+        begin(dir, r)?
+        std.sys.Fs.write(file, std.bytes.of_str("manual edit"))?
+        resume(root, dir)?
+        assert read(dir, "2")?.status == "interrupted"
+        assert std.sys.Fs.read_text(file)? == "manual edit"
+        assert !std.sys.Fs.exists("$dir/inflight")?
+    }
+}

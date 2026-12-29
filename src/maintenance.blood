@@ -63,7 +63,7 @@ priv fn change_archive(history: str, root: str, client: str, a: Restore, archive
     }
     try {
         let dir = vault.approvals.location(history, root)?
-        let fd = lock_writer(dir)?
+        let fd = vault.approvals.lock_writer(root, dir)?
         defer std.sys.close_quiet(move fd)
         let path = "Agent Memory/${a.project}/${a.kind}/${a.key}.md"
         let old = vault.disk.watched(root, path) ?? return .error("Memory unavailable")

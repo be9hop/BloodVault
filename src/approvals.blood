@@ -112,13 +112,14 @@ pub fn safe(text: str) -> bool {
 }
 
 pub fn client_name(client: str) -> str {
-    if safe(client) && client.len() <= 64 && !client.contains("\n") && !client.contains("\t") { client.clone() } else { "MCP" }
+    if client.len() <= 64 && safe(client) && !vault.safety.sensitive(client) && !client.contains("\n") && !client.contains("\t") { client.clone() } else { "MCP" }
 }
 
 priv fn valid(action: str, path: str, before: str, text: str) -> bool {
     if path.len() > 512 || vault.path.clean(path) != .Some(path.clone()) || !vault.path.is_markdown(path) || !safe(path) { return false }
     for part in path.split("/") { if vault.path.is_ignored_dir(part) { return false } }
     if text.trim().is_empty() || text.len() > 4096 || before.len() > 4096 || !safe(text) || !safe(before) { return false }
+    if vault.safety.sensitive(path) || vault.safety.sensitive(before) || vault.safety.sensitive(text) { return false }
     match action {
         "create" => before.is_empty() && vault.path.folder(path) == "Inbox"
         "append" => before.is_empty()
@@ -145,16 +146,21 @@ pub fn submit(history: str, root: str, ix: vault.index.Index, client: str, actio
         let id = ix.find_path(path) ?? return .Err("Note not found")
         if ix.notes[id.to_u64()].path != path { return .Err("Use the exact note path") }
         let d = vault.disk.watched(root, path) ?? return .Err("Note unavailable")
+        if vault.safety.sensitive(d.text) { return .Err("Sensitive note unavailable") }
         if d.read_only || d.text.contains("\r") { return .Err("Expected a UTF-8 note with consistent line endings") }
         let at = position(action, d.text, before) ?? return .Err("The passage must occur exactly once")
+        let after = "${d.text[0..at]}$text${d.text[at + before.len()..d.text.len()]}"
+        if vault.safety.sensitive(after) { return .Err("Possible credential. Remove it before proposing a change") }
         line += std.bytes.count_byte(d.text[0..at], '\n')
         stamp = d.stamp
     }
     let name = client_name(client)
     try {
         let dir = location(history, root)?
+        let fd = lock_writer(root, dir)?
+        defer std.sys.close_quiet(move fd)
         if ids(dir, false)?.len() >= 50 { return .Err("Review pending proposals first") }
-        prepare(dir)?
+        if !vault.safety.reserve(dir, path, "")? { return .Err("Write limit reached. Stop and retry after 60 seconds") }
         if !std.sys.Fs.exists("$dir/pending")? { std.sys.Fs.create_dir_mode("$dir/pending", 0o700)? }
         let id = "${std.sys.Clock.wall().ns}"
         if !valid_id(id) || std.sys.Fs.exists("$dir/$id.json")? { return .Err("Retry this request") }
@@ -164,43 +170,56 @@ pub fn submit(history: str, root: str, ix: vault.index.Index, client: str, actio
     } catch { std.sys.IoError { .. } => .Err("Could not store proposal outside the vault") }
 }
 
-priv fn apply(history: str, root: str, dir: str, r: Request) -> str needs { std.sys.Fs } {
-    if !valid(r.action, r.path, r.before, r.text) { return "invalid" }
+priv enum Edit { Create, Replace { doc: vault.disk.Doc }, Refuse { why: str } }
+
+priv fn plan(history: str, root: str, r: Request) -> Edit needs { std.sys.Fs } {
+    if !valid(r.action, r.path, r.before, r.text) { return .Refuse("invalid") }
     if r.action == "create" {
-        if !vault.disk.inbox_available(root, r.path) { return "conflict" }
-        if vault.disk.create_inbox(root, r.path, r.text, dir) is .Done(_) { return "applied" }
-        return "failed"
+        if !vault.disk.inbox_available(root, r.path) { return .Refuse("conflict") }
+        return .Create
     }
-    if !vault.history.allowed(history, root, r.path) { return "failed" }
-    let d = vault.disk.watched(root, r.path) ?? return "conflict"
-    if d.stamp != r.stamp || d.read_only { return "conflict" }
-    let at = position(r.action, d.text, r.before) ?? return "conflict"
+    if !vault.history.allowed(history, root, r.path) { return .Refuse("failed") }
+    let d = vault.disk.watched(root, r.path) ?? return .Refuse("conflict")
+    if d.stamp != r.stamp || d.read_only { return .Refuse("conflict") }
+    if vault.safety.sensitive(d.text) { return .Refuse("invalid") }
+    let at = position(r.action, d.text, r.before) ?? return .Refuse("conflict")
     d.text = "${d.text[0..at]}${r.text}${d.text[at + r.before.len()..d.text.len()]}"
-    match vault.disk.save(root, r.path, d, false, true, history) {
+    if vault.safety.sensitive(d.text) { return .Refuse("invalid") }
+    .Replace(move d)
+}
+
+/// Bind an approval to the exact reviewed request. Record the expected
+/// post-write stamp before touching the file, including the original BOM/CRLF.
+pub fn decide(history: str, root: str, shown_dir: str, r: Request, approve: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = location(history, root)?
+    if dir != shown_dir || r.status != "pending" { fail std.sys.io(.Invalid, dir) }
+    let fd = lock_writer(root, dir)?
+    defer std.sys.close_quiet(move fd)
+    if read(dir, r.id)? != r { fail std.sys.io(.Invalid, dir) }
+    let edit = if approve { plan(history, root, r) } else { Edit.Refuse("rejected") }
+    let receipt = r.clone()
+    receipt.before = ""
+    receipt.text = ""
+    receipt.decided = time()
+    receipt.status = "applying"
+    match edit {
+        .Create => receipt.stamp = std.hash.xxh64(r.text, 0)
+        .Replace(doc) => receipt.stamp = std.hash.xxh64(vault.disk.encode(doc).view_of(), 0)
+        .Refuse(why) => { receipt.status = why.clone(); receipt.stamp = 0 }
+    }
+    begin(dir, receipt)?
+    std.sys.Fs.remove("$dir/pending/${r.id}.json")?
+    let saved = match edit {
+        .Create => vault.disk.create_inbox(root, r.path, r.text, dir)
+        .Replace(doc) => vault.disk.save(root, r.path, doc, false, true, history)
+        .Refuse(_) => { std.sys.Fs.remove("$dir/inflight")?; return receipt.status.clone() }
+    }
+    receipt.status = match saved {
         .Done(_) => "applied"
         .Conflict => "conflict"
         .Failed(_) => "failed"
     }
-}
-
-/// Compare the exact request shown to the user, then claim it once before
-/// touching the note. A crash leaves an explicit unresolved outcome.
-pub fn decide(history: str, root: str, shown_dir: str, r: Request, approve: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let dir = location(history, root)?
-    if dir != shown_dir || r.status != "pending" || read(dir, r.id)? != r { fail std.sys.io(.Invalid, dir) }
-    let receipt = r.clone()
-    receipt.before = ""
-    receipt.text = ""
-    receipt.stamp = 0
-    receipt.decided = time()
-    receipt.status = if approve { "applying" } else { "rejected" }
-    let file = "$dir/${r.id}.json"
-    exclusive(file, receipt)?
-    std.sys.Fs.remove("$dir/pending/${r.id}.json")?
-    if approve {
-        receipt.status = apply(history, root, dir, r)
-        std.sys.Fs.write_durable(file, std.bytes.of_str(std.json.encode(receipt)), .Ordered)?
-    }
+    complete(dir, receipt)?
     receipt.status.clone()
 }
 

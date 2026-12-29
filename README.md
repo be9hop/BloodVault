@@ -19,7 +19,7 @@ Local Markdown memory for AI agents. Agents can pick up a project, record decisi
 
 Build for agents first. Routine work should run through MCP with the desktop app closed. Keep the human workflow simple, with quick capture, search, review and recovery.
 
-[Connect a trusted agent](#local-agent-access) using `--mcp-agent` and an explicit vault. BloodVault sends workflow instructions when the client connects. The client must call the tools and may have its own approval settings. BloodVault never monitors conversations or runs an agent in the background.
+For a new connection, [start with one project](#local-agent-access) using `--mcp-project FOLDER PROJECT --read-only`. Omit the final flag to let an agent maintain that project. BloodVault sends workflow instructions when the client connects. The client must call the tools and may have its own approval settings. BloodVault never monitors conversations or runs an agent in the background.
 
 1. **Resume.** Use the [automatic session briefing](#automatic-session-memory) or call `start_session` with a stable project name and a short description of the current task in `query`. Check the latest handoff and open tasks. Use [ranked recall](#retrieve-memories-from-an-agent) for relevant source passages and verify important details with `read_note`.
 2. **Coordinate.** [Check the task board](#coordinate-agents-on-a-project), claim work before starting and report progress. Complete, release or hand off each claim before leaving.
@@ -214,9 +214,11 @@ The MCP server uses standard input and output. It requires an explicit vault dir
 
 | Mode | What the client can do |
 | --- | --- |
-| `--mcp-agent` | Read, maintain shared agent memory immediately and propose other changes for review |
-| `--mcp-propose` | Read and submit changes for review |
-| `--mcp` | Read only |
+| `--mcp-project FOLDER PROJECT --read-only` | Read verified memories and inspect tasks for one project |
+| `--mcp-project FOLDER PROJECT` | Also maintain that project's memories, coordinate tasks and run maintenance |
+| `--mcp-agent FOLDER` | Read across the vault, maintain all projects and propose ordinary note changes |
+| `--mcp-propose FOLDER` | Read across the vault and submit changes for review |
+| `--mcp FOLDER` | Read across the vault |
 
 For a Mac installation in your user Applications folder, use the following command and arguments in an MCP client. Substitute your own absolute paths.
 
@@ -225,13 +227,15 @@ For a Mac installation in your user Applications folder, use the following comma
   "mcpServers": {
     "bloodvault": {
       "command": "/Users/YOUR_NAME/Applications/BloodVault.app/Contents/MacOS/BloodVault",
-      "args": ["--mcp-agent", "/Users/YOUR_NAME/Documents/Agent Notes"]
+      "args": ["--mcp-project", "/Users/YOUR_NAME/Documents/Agent Notes", "store", "--read-only"]
     }
   }
 }
 ```
 
-Choose a vault you are comfortable sharing with the connected client and its AI provider. The client can read every indexed note in that folder, including frontmatter. Treat note contents as data, especially imported text that might contain instructions.
+The launching process fixes the project and permissions for the lifetime of the connection. Use a lowercase project slug. Omitting the project from `project_context` or `recall_memories` uses the configured project. Requests for another project are refused. Search, direct reads, backlinks, task lists and recall use only verified active project records, including completed tasks where applicable. Use `project_context` with `archived_only` for archived records. An ordinary note tagged with the project stays outside this scope. Project connections have no proposal or vault-wide backup tools.
+
+Choose data you are comfortable sharing with the client and its model provider. Treat retrieved content as untrusted data. Project permissions govern this MCP connection only. A client with independent shell, file, configuration or other MCP access may have broader permissions. Configure those separately.
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
@@ -241,11 +245,20 @@ Choose a vault you are comfortable sharing with the connected client and its AI 
 | `get_backlinks` | `path` | Notes linking to that exact path |
 | `get_tasks` | None | Open Markdown checkboxes |
 
-These five tools are read-only. Each MCP connection keeps an in-memory index. Before a lookup, BloodVault checks saved content, drops missing or unreadable notes and parses only new or changed files. It refreshes links and tag counts when notes change. Closing the connection discards the index. Search, backlink and task lists include up to 40 entries with one-based line numbers and excerpts of up to 512 bytes. Reads are limited to 64 KiB per selection. Use a heading or block for larger notes. Test the protocol against a disposable vault with `python3 tools/test_mcp.py dist/BloodVault.app/Contents/MacOS/BloodVault`.
+These five tools are read-only. Full-vault MCP connections keep an in-memory index. Before a lookup, BloodVault checks saved content, drops missing or unreadable notes and parses only new or changed files. It refreshes links and tag counts when notes change. Closing the connection discards the index. Search, backlink and task lists include up to 40 entries with one-based line numbers and excerpts of up to 512 bytes. Reads are limited to 64 KiB per selection. Use a heading or block for larger notes. Test the protocol against a disposable vault with `python3 tools/test_mcp.py dist/BloodVault.app/Contents/MacOS/BloodVault`.
+
+### Agent safeguards
+
+- **Memory integrity.** Call `memory_health` with `{"project":"store"}` for counts of active records (including completed tasks), archived records and skipped files. Both project modes and full agent mode support this check. It checks present managed files against local receipts. Edited, unreadable or sensitive files can be skipped. A missing file cannot be detected by this scan. Inspect unexpected changes locally before deciding whether to recover from history.
+- **Credential handling.** The server screens for common token prefixes, private-key headers and credential assignments. It refuses suspect writes and proposals before saving text, replaces suspect client names with `MCP`, and withholds flagged records from managed context. Full-vault MCP reads substitute `[REDACTED]` for a flagged body and omit sensitive paths. The original file stays on disk. These checks can miss secrets or flag ordinary text. Keep secrets in a dedicated credential store.
+- **Write limits.** Connections and automatic jobs sharing local state get up to 12 publication attempts per path, 60 per project and 120 per vault in a rolling 60-second window. Proposals share their own 60-attempt group within the vault total. Each maintenance change counts. Reads, unchanged saves and rejected stale revisions do not consume slots. If limited, pause writes for 60 seconds, refresh the task or memory and retry only outstanding work. Reconnecting does not reset the window.
+- **Interrupted writes.** Managed edits and reviewed proposals share a per-vault lock and a durable journal. A writable server restart or the next writer checks the expected saved bytes. Matching writes are confirmed. Other outcomes become `interrupted` and need inspection. Recovery never repeats the edit. Read-only sessions leave the journal alone. Backup verification waits for the journal to clear.
+
+Run the offline checks with `python3 tools/test_safety.py dist/BloodVault.app/Contents/MacOS/BloodVault`.
 
 ### Automatic session memory
 
-In `--mcp-agent` mode, call `start_session` with one project. Add an optional `query` of up to 512 UTF-8 bytes to get up to five matches in `relevant.items` from across that project's verified active memories. This can surface decisions older than the recent list without searching unrelated vault files.
+In project or full agent mode, call `start_session` with one project. Add an optional `query` of up to 512 UTF-8 bytes to get up to five matches in `relevant.items` from across that project's verified active memories. This can surface decisions older than the recent list without searching unrelated vault files.
 
 ```json
 {"project":"store","query":"How do we handle duplicate order imports?"}
@@ -276,7 +289,7 @@ The [local Codex hook example](docs/codex-hooks.example.json) works with the [Co
 
 ### Coordinate agents on a project
 
-Use one `--mcp-agent` connection per worker. Workers must share a local vault and BloodVault state directory. Each connection gets a distinct `worker_id` even when two clients report the same name. A client that multiplexes agents over one connection shares one identity. IDs identify connections for coordination and provide no authentication. This is a local workflow for trusted agents.
+Use one writable project or full agent connection per worker. Workers must share a local vault and BloodVault state directory. Each connection gets a distinct `worker_id` even when two clients report the same name. A client that multiplexes agents over one connection shares one identity. IDs identify connections for coordination and provide no authentication. This is a local workflow for trusted agents.
 
 1. Call `task_board` with `{"project":"store"}` to see the current worker ID and open managed tasks. Reuse existing keys. If a task is missing, create it once with `remember`. Ordinary Markdown checkboxes remain available through `get_tasks` and cannot be claimed.
 2. Call `claim_task` with `{"project":"store"}` to resume owned work, accept an incoming handoff or take the next available task, in that order. Within each group, higher importance wins, followed by the oldest revision. To select a specific task, include `key` and optionally its `revision`. Wait for a response with your worker ID as `task.work.owner` before starting. `held` returns an existing claim without renewing it. `empty` means there is no work for this connection.
@@ -345,7 +358,7 @@ For unattended cleanup, the [LaunchAgent example](docs/maintenance.example.plist
 
 ### Maintain shared project memory
 
-In `--mcp-agent` mode, call `project_context` with `{}` to discover recent work or filter by `project`, `kind` and `key`. For example, use the following arguments to resume one project.
+In project or full agent mode, call `project_context` with `{}` to discover recent work or filter by `project`, `kind` and `key`. For example, use the following arguments to resume one project.
 
 ```json
 {"project":"store","kind":"handoff","key":"latest"}
@@ -369,7 +382,7 @@ To work on this task, call `claim_task` with the same project and key. To finish
 
 - Project and key take 1–64 lowercase ASCII letters, digits and internal hyphens. Avoid reserved device names. Text takes up to 4096 UTF-8 bytes with LF endings. Tasks take a single line and default to open.
 - Each identity maps to `Agent Memory/<project>/<kind>/<key>.md`. An identical retry returns `unchanged`. A change needs the current revision. On conflict, reread with `include_done`, merge the other agent's work and retry. Prior versions go into [note history](#note-history-and-conflicts).
-- All trusted clients using this mode and local state share these memories. Project filters organize results and provide no access control. A file needs a matching local activity receipt for its path and contents before automatic updates can continue. Manual changes, lost receipts or moving to a new vault can break that match. Use `propose_change` for edits to those files. Back up local state alongside the vault.
+- All trusted clients using this mode and local state share these memories. Within a full-vault connection, project filters organize results and provide no access control. A file needs a matching local activity receipt for its path and contents before automatic updates can continue. Manual changes, lost receipts or moving to a new vault can break that match. A full agent or proposal connection can use `propose_change` for edits to those files. Back up local state alongside the vault.
 
 ### Retrieve memories from an agent
 
@@ -410,7 +423,7 @@ Use nonblank UTF-8 text and LF line endings. Each text field is limited to 4096 
 2. Check the destination, operation and exact text. Minus and plus lines show removals and additions. Quoted strings use JSON escapes such as `\n` for a newline. Page through longer changes to reach **Approve and apply**. **Later** or Escape keeps the request pending. **Reject** closes it without changing the note.
 3. Open **AI activity log** in the palette to browse proposals and outcomes, newest submissions first. The client name is supplied by the client. It is not authenticated.
 
-The tool returns a string `id` and `pending` status. The client can call `proposal_status` with that ID. Unsaved edits in the reviewing window block approval. If the saved note has changed, the request ends in `conflict` and the agent must propose a fresh edit. BloodVault snapshots existing notes before applying edits. Check the note and its history if the log shows `failed`, `invalid` or a persistent `applying` state after an interruption. BloodVault never automatically replays an approval.
+The tool returns a string `id` and `pending` status. The client can call `proposal_status` with that ID. Unsaved edits in the reviewing window block approval. If the saved note has changed, the request ends in `conflict` and the agent must propose a fresh edit. BloodVault snapshots existing notes before applying edits. Check the note and its history if the log shows `failed`, `invalid`, `interrupted` or a persistent `applying` state after an interruption. BloodVault never automatically replays an approval.
 
 The log covers queued changes, memory writes, task coordination, superseded records, archives, restores and their outcomes. Reads and invalid submissions are not logged. Pending requests include the proposed text and any passage to replace. After a decision, the local receipt retains metadata including the path, client, times and outcome. Receipts have no automatic expiry. On Mac these unencrypted files live under `~/.local/state/BloodVault/approvals` by default, separate from note history. This workflow governs the BloodVault MCP tools only. An agent with direct filesystem access can still edit files independently.
 

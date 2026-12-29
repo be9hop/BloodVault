@@ -1,0 +1,65 @@
+/// The per-vault lock serializes managed writes, proposal submissions and
+/// decisions. A single durable marker names the only possible in-flight edit.
+namespace vault.approvals
+
+pub fn lock_writer(root: str, dir: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    prepare(dir)?
+    let fd = std.sys.Fs.open("$dir/agent.lock", .ReadWriteCreateNoFollow)?
+    try {
+        if std.sys.Fs.stat_fd(fd)?.kind != .File { fail std.sys.io(.Invalid, dir) }
+        std.sys.Fs.lock(fd, .Exclusive)?
+        recover(root, dir)?
+    } catch { e => { std.sys.close_quiet(move fd); fail e } }
+    move fd
+}
+
+/// Startup must not create state in an unused vault.
+pub fn resume(root: str, dir: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("$dir/inflight")? { return }
+    let fd = lock_writer(root, dir)?
+    std.sys.close_quiet(move fd)
+}
+
+pub fn begin(dir: str, receipt: Request) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = "$dir/${receipt.id}.json"
+    if !valid_id(receipt.id) || std.sys.Fs.exists(file)? || std.sys.Fs.exists("$dir/inflight")? {
+        fail std.sys.io(.Invalid, dir)
+    }
+    std.sys.Fs.write_durable("$dir/inflight", std.bytes.of_str(receipt.id), .Ordered)?
+    exclusive(file, receipt)?
+}
+
+pub fn complete(dir: str, receipt: Request) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_durable("$dir/${receipt.id}.json", std.bytes.of_str(std.json.encode(receipt)), .Ordered)?
+    std.sys.Fs.remove("$dir/inflight")?
+}
+
+priv fn recover(root: str, dir: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let marker = "$dir/inflight"
+    if !std.sys.Fs.exists(marker)? { return }
+    let data = std.sys.Fs.read_regular_bounded(marker, 32)?
+    let id = std.text.from_utf8_lossy(data.view_of())
+    if !valid_id(id) { fail std.sys.io(.Invalid, marker) }
+    // Publication starts only after an exclusive receipt exists. If the
+    // process died earlier, any pending proposal still needs approval.
+    if std.sys.Fs.exists("$dir/$id.json")? {
+        let r = read(dir, id)?
+        let proposal = r.action == "append" || r.action == "replace" || r.action == "create"
+        if proposal && std.sys.Fs.exists("$dir/pending/$id.json")? {
+            if std.sys.Fs.stat("$dir/pending")?.kind != .Dir { fail std.sys.io(.Invalid, dir) }
+            std.sys.Fs.remove("$dir/pending/$id.json")?
+        }
+        if r.status == "applying" {
+            r.status = "interrupted"
+            if vault.disk.watched(root, r.path) is .Some(d) && !d.read_only && d.stamp == r.stamp {
+                if proposal || (r.path.starts_with("Agent Memory/") && d.text.starts_with("---\nbloodvault_revision: $id\n")) {
+                    r.status = "applied"
+                }
+            }
+            r.decided = time()
+            complete(dir, r)?
+            return
+        }
+    }
+    std.sys.Fs.remove(marker)?
+}

@@ -184,7 +184,7 @@ priv fn next_work(w: Work, worker: str, a: TaskUpdate, now: u64) -> Option<Work>
 
 priv fn valid_update(a: TaskUpdate, worker: str) -> bool {
     if !slug(a.project) || !slug(a.key) || a.revision.is_empty() || !valid_lease(a.lease_seconds) { return false }
-    if a.note.len() > 512 || !vault.approvals.safe(a.note) || (!a.note.is_empty() && a.note.trim().is_empty()) { return false }
+    if a.note.len() > 512 || vault.safety.sensitive(a.note) || !vault.approvals.safe(a.note) || (!a.note.is_empty() && a.note.trim().is_empty()) { return false }
     if !a.target.is_empty() && (a.action != "handoff" || !slug(a.target) || a.target == worker) { return false }
     match a.action {
         "renew" => a.note.is_empty()
@@ -203,7 +203,7 @@ priv fn coordinate(history: str, root: str, client: str, worker: str, claim: Cla
     if update is .Some(a) && !valid_update(a, worker) { return .error("Invalid task update. Progress and handoff need a note of up to 512 UTF-8 bytes") }
     try {
         let dir = vault.approvals.location(history, root)?
-        let fd = lock_writer(dir)?
+        let fd = vault.approvals.lock_writer(root, dir)?
         defer std.sys.close_quiet(move fd)
         let key = claim.key.clone()
         if update.is_none() {

@@ -1,0 +1,78 @@
+/// Content checks are shared by MCP reads, managed writes and proposals.
+/// Never put a suspected value in an error or activity record.
+namespace vault.safety
+
+priv fn word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn spaces(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\\' || s.byte(i) == '"' || s.byte(i) == '\'') { i += 1 }
+    i
+}
+
+priv fn suspect(s: str, token: str, assignment: bool) -> bool {
+    let from: u64 = 0
+    while from < s.len() {
+        let at = std.bytes.find(s, from, s.len(), token)
+        if at == s.len() { return false }
+        from = at + token.len()
+        if at > 0 && word(s.byte(at - 1)) { continue }
+        let pos = from
+        if assignment {
+            pos = spaces(s, pos)
+            if pos >= s.len() || (s.byte(pos) != '=' && s.byte(pos) != ':') { continue }
+            pos = spaces(s, pos + 1)
+        }
+        let end = pos
+        while end < s.len() {
+            let b = s.byte(end)
+            if b <= 32 || b == '"' || b == '\'' || b == ',' || b == '}' { break }
+            end += 1
+        }
+        if end - pos >= (if assignment { 6u64 } else { 16u64 }) { return true }
+    }
+    false
+}
+
+pub fn sensitive(text: str) -> bool {
+    let s = std.text.ascii_lower_str(text)
+    if s.contains("-----begin ") && s.contains("private key-----") { return true }
+    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "sk-", "akia", "asia", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "bearer "] {
+        if suspect(s, prefix, false) { return true }
+    }
+    for field in ["password", "passwd", "api_key", "api-key", "api key", "apikey", "access_token", "access-token", "access token", "refresh_token", "token", "client_secret", "client-secret", "aws_secret_access_key"] {
+        if suspect(s, field, true) { return true }
+    }
+    false
+}
+
+@derive(std.Json)
+priv struct Attempt { at: u64, path: u64, project: u64 }
+
+/// Reserve a slot under the vault writer lock. Count actual publication
+/// attempts across clients, never reads, stale revisions or no-op retries.
+pub fn reserve(dir: str, path: str, project: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let file = "$dir/write-budget.json"
+    let now = (std.sys.Clock.wall().ns / 1000000000).to_u64()
+    let old: Vec<Attempt> = []
+    if std.sys.Fs.exists(file)? {
+        let bytes = std.sys.Fs.read_regular_bounded(file, 32768)?
+        old = std.json.decode(std.text.from_utf8_lossy(bytes.view_of())) catch { _ => fail std.sys.io(.Invalid, file) }
+    }
+    let next = Attempt { at: now, path: std.hash.xxh64(path, 0), project: std.hash.xxh64(project, 0) }
+    let recent: Vec<Attempt> = []
+    let same: u64 = 0
+    let group: u64 = 0
+    for item in move old {
+        if now >= item.at && now - item.at >= 60 { continue }
+        if item.path == next.path { same += 1 }
+        if item.project == next.project { group += 1 }
+        recent.push(move item)
+    }
+    if same >= 12 || group >= 60 || recent.len() >= 120 { return false }
+    recent.push(move next)
+    std.sys.Fs.write_durable(file, std.bytes.of_str(std.json.encode(recent)), .Ordered)?
+    true
+}
