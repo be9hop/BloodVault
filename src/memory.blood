@@ -160,6 +160,8 @@ priv fn ranked(ix: vault.index.Index, q: Query, context: u32, limit: u64) -> Res
     let quota = std.num.max(8u64, 200000 / std.num.max(1u64, ix.len()))
     for i in 0..ix.notes.len() {
         if i.to_u32() == context || !matches(ix.notes[i], q.tags) { continue }
+        if ix.notes[i].path.starts_with("Agent Memory/") && ix.notes[i].text.starts_with("---\nbloodvault_revision: ") &&
+           ix.notes[i].text[0..vault.scan.body_start(ix.notes[i].text)].contains("\nbloodvault_superseded: true\n") { continue }
         let linked = context != vault.index.NONE && (ix.notes[i].to.contains(context) || ix.notes[context.to_u64()].to.contains(i.to_u32()))
         if best(q, ix.notes[i], linked, quota, mut out.partial_embeddings) is .Some(c) && (c.literal > 0 || c.similarity >= 420) {
             let candidate = c.clone()

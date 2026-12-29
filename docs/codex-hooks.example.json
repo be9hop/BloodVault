@@ -1,0 +1,38 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"/Users/YOUR_NAME/Applications/BloodVault.app/Contents/MacOS/BloodVault\" --session-hook \"/Users/YOUR_NAME/Documents/Agent Notes\" store \"/Users/YOUR_NAME/Code/store\"",
+            "timeout": 10,
+            "additionalContextLimit": 6000
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"/Users/YOUR_NAME/Applications/BloodVault.app/Contents/MacOS/BloodVault\" --session-hook \"/Users/YOUR_NAME/Documents/Agent Notes\" store \"/Users/YOUR_NAME/Code/store\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"/Users/YOUR_NAME/Applications/BloodVault.app/Contents/MacOS/BloodVault\" --session-hook \"/Users/YOUR_NAME/Documents/Agent Notes\" store \"/Users/YOUR_NAME/Code/store\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

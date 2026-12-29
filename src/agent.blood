@@ -54,9 +54,17 @@ priv fn catalog(proposals: bool, automatic: bool) -> mcp.Catalog fails { mcp.Err
             r#"{"type":"object","properties":{},"additionalProperties":false}"#)?
     ]
     if automatic {
-        tools.push(tool("project_context", "Start each task here. List active agent memories, handoffs and open tasks, newest first. Filter by project, kind or key. Omit project to discover recent work. Page with offset and limit (1–20).",
+        tools.push(tool("start_session", "Resume a project. Returns latest handoff, automatic checkpoint, open tasks, recent memories and consolidation findings. Use project_context for full text when truncated.",
+            r#"{"type":"object","properties":{"project":{"type":"string","minLength":1,"maxLength":64}},"required":["project"],"additionalProperties":false}"#)?)
+        tools.push(tool("end_session", "Save the latest handoff. Use the revision of handoff/latest from start_session if present. Include progress, blockers and next steps within 4096 UTF-8 bytes including headings.",
+            r#"{"type":"object","properties":{"project":{"type":"string","minLength":1,"maxLength":64},"progress":{"type":"string"},"blockers":{"type":"string"},"next_steps":{"type":"string"},"revision":{"type":"string"}},"required":["project","progress"],"additionalProperties":false}"#, false)?)
+        tools.push(tool("consolidate_memories", "Scan one project for exact duplicates and possible conflicts. Inspect both entries with project_context. Set merge_duplicates=true to redirect up to ten exact duplicates to their newest copy. Possible conflicts are never automatically resolved.",
+            r#"{"type":"object","properties":{"project":{"type":"string","minLength":1,"maxLength":64},"merge_duplicates":{"type":"boolean"},"offset":{"type":"integer","minimum":0}},"required":["project"],"additionalProperties":false}"#, false)?)
+        tools.push(tool("supersede_memory", "Retire a verified outdated record in favor of a current one. Requires both active revisions in the same project and kind. Preserves history and leaves a redirect. Never infer truth from recency alone.",
+            r#"{"type":"object","properties":{"project":{"type":"string","minLength":1,"maxLength":64},"kind":{"type":"string","enum":["decision","preference","fact"]},"key":{"type":"string","minLength":1,"maxLength":64},"revision":{"type":"string"},"replacement_key":{"type":"string","minLength":1,"maxLength":64},"replacement_revision":{"type":"string"}},"required":["project","kind","key","revision","replacement_key","replacement_revision"],"additionalProperties":false}"#, false)?)
+        tools.push(tool("project_context", "List active agent memories, handoffs and open tasks, newest first. Filter by project, kind or key. Omit project to discover recent work. Page with offset and limit (1–20).",
             r#"{"type":"object","properties":{"project":{"type":"string"},"kind":{"type":"string"},"key":{"type":"string"},"include_done":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":20}},"additionalProperties":false}"#)?)
-        tools.push(tool("remember", "Save a fact, preference, decision, task or handoff immediately. Use stable lowercase project and key slugs. To revise, supply the current revision from project_context. For tasks use one line and done=true when finished. Identical retries are safe.",
+        tools.push(tool("remember", "Save a fact, preference, decision, task or handoff immediately. Use stable lowercase project and key slugs. To revise, supply the current revision from project_context. For tasks use one line and done=true when finished. Identical retries are safe. A duplicate returns the existing path and revision. Use the key from that path.",
             r#"{"type":"object","properties":{"project":{"type":"string"},"kind":{"type":"string","enum":["decision","preference","fact","task","handoff"]},"key":{"type":"string"},"text":{"type":"string","maxLength":4096},"revision":{"type":"string"},"done":{"type":"boolean"}},"required":["project","kind","key","text"],"additionalProperties":false}"#, false)?)
     }
     if proposals {
@@ -135,8 +143,27 @@ priv fn lookup(ix: vault.index.Index, call: mcp.Tool.Call) -> mcp.Tool.Result {
 priv fn handle(root: str, identity: std.sys.FileId, history: str, client: str, automatic: bool, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, vault.memory.Model } {
     let info = std.sys.Fs.stat(root) catch { _ => return .error("Vault unavailable") }
     if info.kind != .Dir || info.file_id() != .Some(identity) { return .error("Vault folder changed. Restart the server") }
+    if automatic && call.name == "start_session" {
+        let a = call.decode<Start>() catch { _ => return .error("Expected project") }
+        if !slug(a.project) { return .error("Invalid project") }
+        let brief = briefing(history, root, a.project) catch { _ => return .error("Could not load session") }
+        return mcp.Tool.Result.text(std.json.encode(brief))
+    }
+    if automatic && call.name == "end_session" {
+        let a = call.decode<Finish>() catch { _ => return .error("Expected project, progress and optional blockers, next_steps and revision") }
+        return finish(history, root, client, a)
+    }
+    if automatic && call.name == "consolidate_memories" {
+        let a = call.decode<Audit>() catch { _ => return .error("Expected project, optional merge_duplicates and offset") }
+        return audit(history, root, client, a)
+    }
+    if automatic && call.name == "supersede_memory" {
+        let a = call.decode<Supersede>() catch { _ => return .error("Expected project, kind, key, revision, replacement_key and replacement_revision") }
+        return retire(history, root, client, a, false)
+    }
     if automatic && call.name == "remember" {
         let args = call.decode<MemoryWrite>() catch { _ => return .error("Expected project, kind, key and text, with optional revision and done") }
+        if args.kind == "handoff" && args.key == "auto-checkpoint" { return .error("Reserved for session hooks") }
         return remember(history, root, client, args)
     }
     if !history.is_empty() && call.name == "proposal_status" {

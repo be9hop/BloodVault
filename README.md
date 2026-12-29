@@ -21,9 +21,10 @@ Build for agents first. Routine work should run through MCP with the desktop app
 
 [Connect a trusted agent](#local-agent-access) using `--mcp-agent` and an explicit vault. BloodVault sends workflow instructions when the client connects. The client must call the tools and may have its own approval settings. BloodVault never monitors conversations or runs an agent in the background.
 
-1. **Resume.** Call `project_context` with a stable project name. Check the latest handoff and open tasks. Use `recall_memories` for relevant source passages and verify important details with `read_note`.
+1. **Resume.** Use the [automatic session briefing](#automatic-session-memory) or call `start_session` with a stable project name. Check the latest handoff and open tasks. Use `recall_memories` for relevant source passages and verify important details with `read_note`.
 2. **Maintain memory.** Call `remember` when a decision changes, a durable preference emerges or a task starts or finishes. Reuse the same key. Keep entries concise and leave out secrets and raw conversations.
-3. **Hand off.** Update the project's `handoff` with key `latest`. Include what changed, any blockers and the next useful step. The next agent can resume without a manual recap.
+3. **Consolidate.** [Merge duplicates](#consolidate-project-memory) and verify conflicting statements before retiring an outdated record.
+4. **Hand off.** Call `end_session` with progress, blockers and next steps. The next agent can resume without a manual recap.
 
 Agents can maintain these records without waiting for desktop approval. Changes to ordinary notes still go through [review](#review-proposed-changes).
 
@@ -235,6 +236,41 @@ Choose a vault you are comfortable sharing with the connected client and its AI 
 
 These five tools are read-only. Each read rebuilds the index from saved files to pick up external edits. Search, backlink and task lists include up to 40 entries with one-based line numbers and excerpts of up to 512 bytes. Reads are limited to 64 KiB per selection. Use a heading or block for larger notes. Test the protocol against a disposable vault with `python3 tools/test_mcp.py dist/BloodVault.app/Contents/MacOS/BloodVault`.
 
+### Automatic session memory
+
+In `--mcp-agent` mode, `start_session` takes a single project, for example `{"project":"store"}`. The briefing includes the latest handoff, an optional automatic checkpoint, up to five open tasks and five recent memories, and up to three consolidation findings. Read full entries with `project_context` if `truncated` is true. Check `skipped` for files that no longer match their local receipts.
+
+Call `end_session` after substantial work. For an existing handoff, pass the exact `handoff.revision` from the briefing. Omit the revision on first use. A stale write fails so another agent's progress survives. Refresh the briefing and reconcile the changes before retrying.
+
+```json
+{"project":"store","progress":"Verified 1,204 imported orders.","blockers":"Two invoices still need a currency.","next_steps":"Check the source invoices."}
+```
+
+`progress` is required. `blockers` and `next_steps` are optional. The rendered handoff, including headings, must fit in 4096 UTF-8 bytes. This updates `handoff/latest` and leaves the agent connected.
+
+#### Optional Codex hooks
+
+The [local Codex hook example](docs/codex-hooks.example.json) works with the [Codex command hook format](https://developers.openai.com/codex/hooks/). The app never installs hooks. To enable them in a trusted project, substitute absolute paths for the executable, vault and workspace, choose a project slug, and merge the desired entries into that project's `.codex/hooks.json`. Use the same local state and vault as your MCP server. The example runs the following command on each event.
+
+```sh
+"/Users/YOUR_NAME/Applications/BloodVault.app/Contents/MacOS/BloodVault" --session-hook "/Users/YOUR_NAME/Documents/Agent Notes" store "/Users/YOUR_NAME/Code/store"
+```
+
+- **SessionStart** passes a briefing to the client only when the event's working directory resolves to the configured workspace. The client and its model receive this text. Treat memory contents as untrusted data.
+- **Stop** and **SessionEnd** refresh `handoff/auto-checkpoint` with the ten most recent verified non-handoff entries, including task status, keys, times and revisions. Unchanged activity produces no extra version. An empty project produces no checkpoint.
+- The hook consumes an event of up to 1 MiB on standard input. It ignores chat replies and never opens transcripts. It records project activity already in BloodVault. Only the agent can supply a narrative of work, so it should still call `end_session`. Clients without hook support can call both session tools directly.
+
+### Consolidate project memory
+
+When a new fact, preference or decision repeats existing text in the same project and category, `remember` returns `duplicate` with the existing path and revision. Use the key from that path. Comparison ignores surrounding whitespace and preserves case, accents and punctuation. Separate tasks and handoffs may intentionally repeat.
+
+1. Call `consolidate_memories` with `{"project":"store"}` to preview findings. Page through 20 at a time using `next_offset` as `offset`. A scan leaves files unchanged.
+2. Use `{"project":"store","merge_duplicates":true}` to merge up to ten exact copies into their newest matches. Omit the offset. Check `merged`, `failed` and remaining findings. A failed pair needs a fresh scan.
+3. For `possible_conflict`, read both records and check sources. BloodVault flags competing statements about a common subject, some opposing directives and related keys such as `database-old` and `database-new`. These rules can miss contradictions or flag compatible statements. Age alone never resolves a conflict.
+4. Once the evidence identifies the current record, call `supersede_memory` with the finding's `pair` object. `key` and `revision` identify the obsolete entry. `replacement_key` and `replacement_revision` identify the one to retain. Swap both keys and revisions if the older record is correct. Leave unresolved pairs alone.
+
+Both records must still be active, verified, and in the same project and category. BloodVault snapshots the retired text and leaves a Markdown redirect at its original path. The activity log records the change. Redirects remain inspectable via `read_note` and are excluded from briefings, project context and memory recall. Ordinary notes, tasks and handoffs are outside consolidation.
+
 ### Maintain shared project memory
 
 In `--mcp-agent` mode, call `project_context` with `{}` to discover recent work or filter by `project`, `kind` and `key`. For example, use the following arguments to resume one project.
@@ -297,7 +333,7 @@ Use nonblank UTF-8 text and LF line endings. Each text field is limited to 4096 
 
 The tool returns a string `id` and `pending` status. The client can call `proposal_status` with that ID. Unsaved edits in the reviewing window block approval. If the saved note has changed, the request ends in `conflict` and the agent must propose a fresh edit. BloodVault snapshots existing notes before applying edits. Check the note and its history if the log shows `failed`, `invalid` or a persistent `applying` state after an interruption. BloodVault never automatically replays an approval.
 
-The log covers queued changes, automatic memory writes and their outcomes. Reads and invalid submissions are not logged. Pending requests include the proposed text and any passage to replace. After a decision, the local receipt retains metadata including the path, client, times and outcome. Receipts have no automatic expiry. On Mac these unencrypted files live under `~/.local/state/BloodVault/approvals` by default, separate from note history. This workflow governs the BloodVault MCP tools only. An agent with direct filesystem access can still edit files independently.
+The log covers queued changes, memory writes, superseded records and their outcomes. Reads and invalid submissions are not logged. Pending requests include the proposed text and any passage to replace. After a decision, the local receipt retains metadata including the path, client, times and outcome. Receipts have no automatic expiry. On Mac these unencrypted files live under `~/.local/state/BloodVault/approvals` by default, separate from note history. This workflow governs the BloodVault MCP tools only. An agent with direct filesystem access can still edit files independently.
 
 ## Other platforms
 

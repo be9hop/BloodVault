@@ -40,3 +40,30 @@ test "agent ownership requires an applied receipt for the exact path and bytes" 
         assert std.sys.Fs.read_text("$root/$path")? == text
     }
 }
+
+priv fn example(key: str, text: str, kind: str = "decision") -> Entry {
+    Entry { project: "example", kind: kind.clone(), key: key.clone(), text: text.clone(), done: false,
+        path: "", revision: key.clone(), updated: "", client: "local" }
+}
+
+test "consolidation separates exact copies from possible contradictions" {
+    let current = example("cache", "Use Redis.")
+    let old = example("rules", "Do not use Redis.")
+    let copy = example("extra", " Use Redis.\n")
+    let other = example("extra", "Use Redis.", "fact")
+    let issues = inspect([current, old, copy, other])
+    assert issues.len() == 2
+    assert issues[0].reason == "possible_conflict" && issues[0].pair.key == "rules"
+    assert issues[1].reason == "duplicate" && issues[1].pair.replacement_key == "cache"
+    assert inspect([example("db", "Postgres"), example("db-old", "SQLite")]).len() == 1
+    assert inspect([example("qa", "Sign in", "task"), example("test", "Sign in", "task")]).is_empty()
+    assert inspect([example("plain", "resume"), example("accent", "résumé")]).is_empty()
+}
+
+test "briefing clips on a character boundary without altering underlying memory" {
+    let full = example("doc", "a📝bc")
+    let truncated = false
+    let small = clip(full, 3, mut truncated)
+    assert small.text == "a…" && truncated
+    assert full.text == "a📝bc"
+}

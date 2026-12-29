@@ -25,3 +25,10 @@ test "agent access requires one explicit folder and never defaults to the last v
     assert parse(["--mcp", "A", "B"]) is .Wrong { why: _ }
     assert parse(["--mcp", "A"]) == .Serve { folder: "A" }
 }
+
+test "session hooks need an explicit vault, project and workspace" {
+    assert parse(["--session-hook", "/notes", "app", "/project"]) == .Hook { folder: "/notes", project: "app", workspace: "/project" }
+    assert parse(["--session-hook", "/notes", "app"]) is .Wrong { .. }
+    assert parse(["--session-hook", "/notes", "", "/project"]) is .Wrong { .. }
+    assert parse(["--session-hook", "/notes", "app", "/project", "other"]) is .Wrong { .. }
+}

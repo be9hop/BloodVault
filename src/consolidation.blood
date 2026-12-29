@@ -1,0 +1,121 @@
+namespace vault.agent
+
+priv fn durable(kind: str) -> bool {
+    kind == "fact" || kind == "decision" || kind == "preference"
+}
+
+priv struct Replacement { key: str, revision: str, duplicate: bool }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Supersede {
+    project: str
+    kind: str
+    key: str
+    revision: str
+    replacement_key: str
+    replacement_revision: str
+}
+
+priv fn retire(history: str, root: str, client: str, a: Supersede, duplicate: bool) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    if !durable(a.kind) || !slug(a.project) || !slug(a.key) || !slug(a.replacement_key) ||
+        a.key == a.replacement_key || a.revision.is_empty() || a.replacement_revision.is_empty() {
+        return .error("Use distinct active facts, preferences or decisions of the same project and kind with both revisions")
+    }
+    let dest = "Agent Memory/${a.project}/${a.kind}/${a.replacement_key}"
+    let write = MemoryWrite { project: a.project.clone(), kind: a.kind.clone(), key: a.key.clone(),
+        revision: a.revision.clone(), text: "Superseded by [[$dest]]." }
+    remember(history, root, client, write, .Some(Replacement { key: a.replacement_key.clone(), revision: a.replacement_revision.clone(), duplicate }))
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Audit { project: str, merge_duplicates: bool = false, offset: u64 = 0 }
+
+@derive(std.Json)
+priv struct Finding { reason: str, pair: Supersede }
+
+@derive(std.Json)
+priv struct Report {
+    items: Vec<Finding> = []
+    total: u64 = 0
+    skipped: u64 = 0
+    merged: u64 = 0
+    failed: u64 = 0
+    next_offset: Option<u64> = .None
+}
+
+/// Detect competing values for explicit subjects. Similarity alone never
+/// authorizes an edit. Prefer an agent's judgment for natural language.
+priv fn subject(item: Entry) -> str {
+    let line = std.text.lower(item.text.trim())
+    for separator in [": ", " = ", " is ", " are ", " uses ", " should ", " must "] {
+        let at = line.find(separator) catch { _ => continue }
+        if at > 0 && at <= 100 && !line[0..at].contains("\n") {
+            return "subject/${line[0..at].trim()}"
+        }
+    }
+    for prefix in ["do not ", "don't ", "never ", "always ", "avoid "] {
+        if line.starts_with(prefix) { return "directive/${line[prefix.len()..line.len()].trim()}" }
+    }
+    "directive/$line"
+}
+
+priv fn base_key(key: str) -> str {
+    for suffix in ["-old", "-new", "-latest", "-current", "-previous"] {
+        if key.ends_with(suffix) { return key[0..key.len() - suffix.len()].clone() }
+    }
+    key.clone()
+}
+
+priv fn finding(old: Entry, recent: Entry, reason: str) -> Finding {
+    Finding { reason: reason.clone(), pair: Supersede { project: old.project.clone(), kind: old.kind.clone(),
+        key: old.key.clone(), revision: old.revision.clone(), replacement_key: recent.key.clone(),
+        replacement_revision: recent.revision.clone() } }
+}
+
+/// Entries are newest first. Compare with the newest candidate per bucket
+/// instead of comparing all pairs. Callers always pass a single project.
+priv fn inspect(items: Vec<Entry>) -> Vec<Finding> {
+    let exact: Map<str, u64> = Map.new()
+    let topics: Map<str, u64> = Map.new()
+    let keys: Map<str, u64> = Map.new()
+    let out: Vec<Finding> = []
+    for i in 0..items.len() {
+        let e = items[i]
+        if !durable(e.kind) { continue }
+        let content = "${e.kind}/${e.text.trim()}"
+        if exact.lookup(content) is .Some(at) {
+            out.push(finding(e, items[at], "duplicate"))
+            continue
+        }
+        exact.insert(move content, i)
+        let topic = "${e.kind}/${subject(e)}"
+        let key = "${e.kind}/${base_key(e.key)}"
+        let related = topics.lookup(topic) ?? (keys.lookup(key) ?? i)
+        if related != i { out.push(finding(e, items[related], "possible_conflict")) }
+        if topics.lookup(topic).is_none() { topics.insert(move topic, i) }
+        if keys.lookup(key).is_none() { keys.insert(move key, i) }
+    }
+    out
+}
+
+priv fn audit(history: str, root: str, client: str, a: Audit) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    if !slug(a.project) || (a.merge_duplicates && a.offset != 0) { return .error("Use one project and omit offset when merging") }
+    let dir = vault.approvals.location(history, root) catch { _ => return .error("Memory state unavailable") }
+    let rows: Vec<Entry> = []
+    let report = Report {}
+    report.skipped = collect(root, dir, ContextQuery { project: a.project.clone() }, mut rows) catch { _ => return .error("Cannot load project") }
+    rows.sort_by { a,b => b.revision.cmp(a.revision) }
+    let issues = inspect(rows)
+    for issue in issues {
+        if a.merge_duplicates && issue.reason == "duplicate" && report.merged + report.failed < 10 {
+            if retire(history, root, client, issue.pair, true).is_error() { report.failed += 1 }
+            else { report.merged += 1; continue }
+        }
+        if report.total >= a.offset && report.items.len() < 20 { report.items.push(issue.clone()) }
+        report.total += 1
+    }
+    if report.total > a.offset && report.total - a.offset > 20 { report.next_offset = .Some(a.offset + 20) }
+    mcp.Tool.Result.text(std.json.encode(report))
+}

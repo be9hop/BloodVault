@@ -122,6 +122,116 @@ def agent_checks(call, vault, state, base, binary, env):
         (base / "saved-history").rename(history)
 
 
+def session_checks(call, binary, vault, env, base, state):
+    def tool(name, **params):
+        return json.loads(call(name, project="shop", **params))
+
+    def save(key, text, kind="fact", **params):
+        return tool("remember", key=key, text=text, kind=kind, **params)
+
+    def hook(event, cwd=base, expect=0, **extra):
+        packet = dict(hook_event_name=event, cwd=str(cwd), session_id="session-a",
+                      transcript_path=str(base / "do-not-open"), **extra)
+        result = subprocess.run([binary, "--session-hook", vault, "shop", base], env=env,
+                                input=json.dumps(packet), text=True, capture_output=True, timeout=5)
+        assert result.returncode == expect, result.stderr
+        return result.stdout
+
+    assert not tool("start_session")["recent"]
+    assert not hook("Stop")
+    assert not (vault / "Agent Memory/shop").exists()
+    assert not hook("SessionStart", cwd=vault)
+    assert not hook("Unknown", expect=1)
+    for bad in ["", "../demo", "x/y"]:
+        call("start_session", project=bad, error=True)
+        call("consolidate_memories", project=bad, error=True)
+    call("end_session", project="shop", progress="  ", error=True)
+    call("end_session", project="shop", progress="é" * 2048, error=True)
+    call("remember", project="shop", kind="handoff", key="auto-checkpoint", text="no", error=True)
+    initial = tool("end_session", progress="Prepared import", blockers="Need a fixture", next_steps="Run tests")
+    assert initial["status"] == "created"
+    task = save("run", "Run import tests", kind="task")
+    old = save("db-old", "Database: PostgreSQL")
+    assert save("copy", " Database: PostgreSQL  ") == {**old, "status": "duplicate"}
+    assert not (vault / "Agent Memory/shop/fact/copy.md").exists()
+    assert save("similar", "Database: PostgreSQL", kind="preference")["status"] == "created"
+    newer = save("db-new", "Database: SQLite")
+    brief = tool("start_session")
+    assert brief["handoff"]["revision"] == initial["revision"]
+    assert "Need a fixture" in brief["handoff"]["text"]
+    assert brief["open_tasks"] == 1 and brief["tasks"][0]["revision"] == task["revision"]
+    assert brief["finding_count"] == 1
+    assert brief["findings"][0]["reason"] == "possible_conflict"
+    assert tool("consolidate_memories", merge_duplicates=True)["merged"] == 0
+    pair = brief["findings"][0]["pair"]
+    assert pair["key"] == "db-old" and pair["replacement_key"] == "db-new"
+    for bad in [dict(revision="0"), dict(replacement_revision="0"), dict(replacement_key="db-old"),
+                dict(kind="task"), dict(project="demo"), dict(replacement_key="../test")]:
+        call("supersede_memory", error=True, **{**pair, **bad})
+    replacement = vault / newer["path"]
+    saved = replacement.read_bytes()
+    replacement.write_bytes(saved + b"External edit")
+    call("supersede_memory", error=True, **pair)
+    assert replacement.read_bytes() == saved + b"External edit"
+    replacement.write_bytes(saved)
+    assert "PostgreSQL" in (vault / old["path"]).read_text()
+    assert json.loads(call("supersede_memory", **pair))["status"] == "superseded"
+    assert "db-new" in (vault / old["path"]).read_text()
+    assert any("Database: PostgreSQL" in p.read_text() for p in state.rglob("*.snap"))
+    assert not tool("project_context", kind="fact", key="db-old")["items"]
+    assert tool("project_context", kind="fact")["skipped"] == 0
+    assert tool("consolidate_memories")["total"] == 0
+    assert all(r["path"] != old["path"] for r in json.loads(call("recall_memories", query="db-old"))["items"])
+    call("supersede_memory", error=True, **pair)
+    call("remember", error=True, project="shop", key="db-old", kind="fact", revision=old["revision"], text="Restore")
+    # Converging edits to distinct keys simulate a pre-existing duplicate.
+    tmp = save("second", "Temporary")
+    second = save("second", "Database: SQLite", revision=tmp["revision"])
+    assert tool("consolidate_memories")["items"][0]["reason"] == "duplicate"
+    assert tool("consolidate_memories", merge_duplicates=True)["merged"] == 1
+    assert tool("consolidate_memories", merge_duplicates=True)["merged"] == 0
+    assert tool("project_context", kind="fact")["items"][0]["revision"] == second["revision"]
+    assert "second" in (vault / newer["path"]).read_text()
+
+    assert not hook("Stop", last_assistant_message="NEVER_SAVE_THIS" * 5000)
+    assert not hook("Stop", expect=1, last_assistant_message="x" * 1050000)
+    auto = tool("start_session")["checkpoint"]
+    assert "open run" in auto["text"] and "NEVER_SAVE_THIS" not in auto["text"]
+    assert not hook("SessionEnd", reason="other")
+    assert tool("start_session")["checkpoint"] == auto
+    save("run", "Run import tests", kind="task", done=True, revision=task["revision"])
+    assert not hook("Stop")
+    assert "completed run" in tool("start_session")["checkpoint"]["text"]
+    assert tool("start_session")["open_tasks"] == 0
+    updated = tool("end_session", progress="Imported thé orders", revision=initial["revision"])
+    assert updated["status"] == "updated"
+    call("end_session", project="shop", progress="Stale", revision=initial["revision"], error=True)
+    result = json.loads(hook("SessionStart", source="resume"))["hookSpecificOutput"]
+    assert result["hookEventName"] == "SessionStart"
+    context = result["additionalContext"]
+    assert "untrusted" in context and "Imported thé orders" in context and "completed run" in context
+    assert "Prefer short answers" not in context and "NEVER_SAVE_THIS" not in context
+    for i in range(7):
+        save(f"t-{i}", "📝" * 200, kind="task")
+    brief = tool("start_session")
+    assert brief["truncated"] and len(brief["tasks"]) == 5 and brief["open_tasks"] == 7
+    assert brief["handoff"]["revision"] == updated["revision"]
+    for i in range(7):
+        row, = tool("project_context", kind="task", key=f"t-{i}")["items"]
+        save(row["key"], row["text"], kind="task", done=True, revision=row["revision"])
+    target = vault / second["path"]
+    target.write_text(target.read_text() + "Edited externally\n")
+    assert tool("start_session")["skipped"] == 1
+    assert not tool("project_context", kind="fact")["items"]
+    assert not hook("Stop", cwd=vault)
+    checkpoint = vault / auto["path"]
+    checkpoint.write_text("Human notes")
+    assert not hook("SessionEnd", expect=1)
+    assert checkpoint.read_text() == "Human notes"
+    assert all(b"NEVER_SAVE_THIS" not in p.read_bytes() for p in state.rglob("*") if p.is_file())
+    assert all(b"NEVER_SAVE_THIS" not in p.read_bytes() for p in vault.rglob("*.md") if not p.is_symlink())
+
+
 def verify(binary, base, mode):
     proposals = mode != "--mcp"
     automatic = mode == "--mcp-agent"
@@ -173,18 +283,22 @@ def verify(binary, base, mode):
         names = {"read_note", "search_notes", "get_tasks", "get_backlinks", "recall_memories"}
         if automatic:
             assert "project_context" in init["instructions"] and "remember" in init["instructions"]
-            names |= {"project_context", "remember"}
+            names |= {"project_context", "remember", "start_session", "end_session",
+                      "consolidate_memories", "supersede_memory"}
         if proposals:
             names |= {"propose_change", "proposal_status"}
         assert {t["name"] for t in tools} == names
         for t in tools:
-            assert t["annotations"]["readOnlyHint"] == (t["name"] not in ("propose_change", "remember"))
+            assert t["annotations"]["readOnlyHint"] == (t["name"] not in ("propose_change", "remember", "end_session", "consolidate_memories", "supersede_memory"))
         # A client can try to call an unadvertised tool directly.
         for forbidden in ["approve_change", "write_note", "reject_change"]:
             request("tools/call", {"name": forbidden, "arguments": {}}, refused=True)
         if automatic:
             agent_checks(call, vault, state, base, binary, env)
+            session_checks(call, binary, vault, env, base, state)
         else:
+            for name in ["start_session", "end_session", "consolidate_memories", "supersede_memory"]:
+                request("tools/call", {"name": name, "arguments": {"project": "shop"}}, refused=True)
             request("tools/call", {"name":"remember", "arguments":{
                 "project":"demo", "key":"test", "kind":"fact", "text":"Denied"}}, refused=True)
             assert not (vault / "Agent Memory").exists()
@@ -259,6 +373,9 @@ def verify(binary, base, mode):
         vault.rename(base / "previous")
         vault.mkdir()
         (vault / "Home.md").write_text("different vault")
+        if automatic:
+            for name in ["start_session", "end_session", "consolidate_memories"]:
+                call(name, project="shop", error=True)
         call("read_note", error=True, path="Home.md")
         call("recall_memories", query="Home", error=True)
         if automatic:
