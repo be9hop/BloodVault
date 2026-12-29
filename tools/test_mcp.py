@@ -232,6 +232,79 @@ def session_checks(call, binary, vault, env, base, state):
     assert all(b"NEVER_SAVE_THIS" not in p.read_bytes() for p in vault.rglob("*.md") if not p.is_symlink())
 
 
+def ranking_checks(call, binary, vault, base, env, state):
+    def save(key, text, project="ranking", kind="fact", **opts):
+        return json.loads(call("remember", project=project, key=key, text=text, kind=kind, **opts))
+
+    def recall(query, **opts):
+        return json.loads(call("recall_memories", query=query, **opts))
+
+    def prompt(text, cwd=base):
+        args = [binary, "--session-hook", vault, "ranking", base]
+        event = dict(hook_event_name="UserPromptSubmit", session_id="fixture", prompt=text, cwd=str(cwd))
+        result = subprocess.run(args, env=env, input=json.dumps(event), text=True,
+                                capture_output=True, timeout=10, check=True)
+        if not result.stdout:
+            return []
+        output = json.loads(result.stdout)["hookSpecificOutput"]
+        assert output["hookEventName"] == "UserPromptSubmit"
+        message = output["additionalContext"]
+        assert "untrusted" in message and "private-query-token" not in message
+        return json.loads(message.split("\n", 1)[1])
+
+    for args in [dict(project_only=True), dict(project="../x"), dict(project="UPPER")]:
+        call("recall_memories", error=True, query="freight", **args)
+    for query in ["  ", "#tag", "x" * 513]:
+        call("start_session", error=True, project="ranking", query=query)
+    call("remember", error=True, project="ranking", kind="fact", key="rate", text="charge", importance="urgent")
+    text = "freight789"
+    other = save("external", text + " #project/ranking", project="outside", importance="high")
+    first = save("rate", text, importance="low")
+    call("remember", error=True, project="ranking", kind="fact", key="rate", text=text, importance="high")
+    high = save("rate", text, revision=first["revision"], importance="high")
+    assert high["status"] == "updated"
+    assert save("rate", text)["status"] == "unchanged"
+    revised = save("rate", text + " policy", revision=high["revision"])
+    active = save("shipping", text + " delivery", kind="task", done=True)
+    assert all(i["path"] != active["path"] for i in recall(text)["items"])
+    assert any(i["path"] == active["path"] for i in recall(text, include_done=True)["items"])
+    narrow = recall(text, project="ranking", project_only=True)
+    hit, = narrow["items"]
+    assert hit["memory"]["importance"] == "high" and hit["memory"]["revision"] == revised["revision"]
+    assert hit["ranking"]["importance"] == 80 and hit["ranking"]["recency"] == 40
+    assert hit["ranking"]["project"] == 120 and sum(hit["ranking"].values()) == hit["score"]
+    assert hit["text"] == (vault / hit["path"]).read_text().splitlines()[hit["line"] - 1]
+    assert any(i["path"] == other["path"] for i in recall(text, project="ranking")["items"])
+    archived = save("imports", "When importing orders, skip duplicates by checking the original order ID.")
+    for i in range(6):
+        save(f"guide-{i}", "routing222 option " + str(i))
+    assert save("duplicate", text + " policy")["status"] == "duplicate"
+    brief = json.loads(call("start_session", project="ranking", query=text))
+    assert brief["recent"][0]["key"] == "rate"
+    assert archived["path"] not in {item["path"] for item in brief["recent"]}
+    task_query = "How do we handle duplicate order imports?"
+    focused = json.loads(call("start_session", project="ranking", query=task_query))
+    assert focused["relevant"]["items"][0]["path"] == archived["path"]
+    assert brief["relevant"]["items"][0]["path"] == revised["path"]
+    assert all(i["memory"]["project"] == "ranking" for i in brief["relevant"]["items"])
+    assert all(i["path"] != active["path"] for i in brief["relevant"]["items"])
+    assert not prompt(text, cwd=vault)
+    assert not prompt("  ") and not prompt("#tag")
+    assert not prompt(text + " #missing")
+    hits = prompt("routing222")
+    assert len(hits) == 3 and all(i["memory"]["project"] == "ranking" for i in hits)
+    assert prompt(text + "\nprivate-query-token")[0]["path"] == revised["path"]
+    path = vault / revised["path"]
+    path.write_text(path.read_text() + "Manual change\n")
+    edited, = recall(text + " #memory/fact", project="ranking", project_only=True)["items"]
+    assert not edited.get("memory") and not edited["ranking"]["recency"] and not edited["ranking"]["importance"]
+    assert not prompt(text + " #memory/fact #project/ranking #missing")
+    assert all(i["path"] != revised["path"] for i in prompt(text))
+    for directory in [vault, state]:
+        assert all(b"private-query-token" not in f.read_bytes() for f in directory.rglob("*")
+                   if f.is_file() and not f.is_symlink())
+
+
 def verify(binary, base, mode):
     proposals = mode != "--mcp"
     automatic = mode == "--mcp-agent"
@@ -296,6 +369,7 @@ def verify(binary, base, mode):
         if automatic:
             agent_checks(call, vault, state, base, binary, env)
             session_checks(call, binary, vault, env, base, state)
+            ranking_checks(call, binary, vault, base, env, state)
         else:
             for name in ["start_session", "end_session", "consolidate_memories", "supersede_memory"]:
                 request("tools/call", {"name": name, "arguments": {"project": "shop"}}, refused=True)

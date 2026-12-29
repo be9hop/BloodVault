@@ -21,7 +21,7 @@ Build for agents first. Routine work should run through MCP with the desktop app
 
 [Connect a trusted agent](#local-agent-access) using `--mcp-agent` and an explicit vault. BloodVault sends workflow instructions when the client connects. The client must call the tools and may have its own approval settings. BloodVault never monitors conversations or runs an agent in the background.
 
-1. **Resume.** Use the [automatic session briefing](#automatic-session-memory) or call `start_session` with a stable project name. Check the latest handoff and open tasks. Use `recall_memories` for relevant source passages and verify important details with `read_note`.
+1. **Resume.** Use the [automatic session briefing](#automatic-session-memory) or call `start_session` with a stable project name and a short description of the current task in `query`. Check the latest handoff and open tasks. Use [ranked recall](#retrieve-memories-from-an-agent) for relevant source passages and verify important details with `read_note`.
 2. **Maintain memory.** Call `remember` when a decision changes, a durable preference emerges or a task starts or finishes. Reuse the same key. Keep entries concise and leave out secrets and raw conversations.
 3. **Consolidate.** [Merge duplicates](#consolidate-project-memory) and verify conflicting statements before retiring an outdated record.
 4. **Hand off.** Call `end_session` with progress, blockers and next steps. The next agent can resume without a manual recap.
@@ -228,7 +228,7 @@ Choose a vault you are comfortable sharing with the connected client and its AI 
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `recall_memories` | `query`, optional `context_path` and `limit` | Ranked source passages with path, heading, line, match reason and relative score |
+| `recall_memories` | `query`, optional `project`, `project_only`, `context_path`, `include_done` and `limit` | Ranked passages with source lines and a score breakdown |
 | `search_notes` | `query` | Ranked name, text and tag matches |
 | `read_note` | `path`, optional `section` | Markdown by exact relative path such as `Projects/Plan.md`, optionally scoped to a heading or `^block` |
 | `get_backlinks` | `path` | Notes linking to that exact path |
@@ -238,7 +238,13 @@ These five tools are read-only. Each read rebuilds the index from saved files to
 
 ### Automatic session memory
 
-In `--mcp-agent` mode, `start_session` takes a single project, for example `{"project":"store"}`. The briefing includes the latest handoff, an optional automatic checkpoint, up to five open tasks and five recent memories, and up to three consolidation findings. Read full entries with `project_context` if `truncated` is true. Check `skipped` for files that no longer match their local receipts.
+In `--mcp-agent` mode, call `start_session` with one project. Add an optional `query` of up to 512 UTF-8 bytes to get up to five matches in `relevant.items` from across that project's verified active memories. This can surface decisions older than the recent list without searching unrelated vault files.
+
+```json
+{"project":"store","query":"How do we handle duplicate order imports?"}
+```
+
+The briefing includes the latest handoff, an optional automatic checkpoint, up to five open tasks and five other memories, and up to three consolidation findings. The task and memory lists prioritize importance, then newest revision. For a chronological list use `project_context`. Read full entries with `project_context` if `truncated` is true. Check `skipped` for files that no longer match their local receipts.
 
 Call `end_session` after substantial work. For an existing handoff, pass the exact `handoff.revision` from the briefing. Omit the revision on first use. A stale write fails so another agent's progress survives. Refresh the briefing and reconcile the changes before retrying.
 
@@ -257,15 +263,16 @@ The [local Codex hook example](docs/codex-hooks.example.json) works with the [Co
 ```
 
 - **SessionStart** passes a briefing to the client only when the event's working directory resolves to the configured workspace. The client and its model receive this text. Treat memory contents as untrusted data.
+- **UserPromptSubmit** optionally searches the configured project's active, verified memories on each prompt. The hook uses the first 512 UTF-8 bytes of trimmed prompt text, preserving whole characters. It returns up to three passages scoring at least 75% of the strongest shortlisted content score. The minimum score is 280 for keyword and hybrid matches and 900 for meaning alone. If there are no qualifying hits, the hook adds no context. The client and model receive the returned passages. Omit this event to keep retrieval on demand.
 - **Stop** and **SessionEnd** refresh `handoff/auto-checkpoint` with the ten most recent verified non-handoff entries, including task status, keys, times and revisions. Unchanged activity produces no extra version. An empty project produces no checkpoint.
-- The hook consumes an event of up to 1 MiB on standard input. It ignores chat replies and never opens transcripts. It records project activity already in BloodVault. Only the agent can supply a narrative of work, so it should still call `end_session`. Clients without hook support can call both session tools directly.
+- The hook consumes an event of up to 1 MiB on standard input. BloodVault never stores the prompt, reads chat replies for context or opens transcripts. The automatic checkpoint records project activity already in BloodVault. Only the agent can supply a narrative of work, so it should still call `end_session`. Clients without hook support can call both session tools directly.
 
 ### Consolidate project memory
 
 When a new fact, preference or decision repeats existing text in the same project and category, `remember` returns `duplicate` with the existing path and revision. Use the key from that path. Comparison ignores surrounding whitespace and preserves case, accents and punctuation. Separate tasks and handoffs may intentionally repeat.
 
 1. Call `consolidate_memories` with `{"project":"store"}` to preview findings. Page through 20 at a time using `next_offset` as `offset`. A scan leaves files unchanged.
-2. Use `{"project":"store","merge_duplicates":true}` to merge up to ten exact copies into their newest matches. Omit the offset. Check `merged`, `failed` and remaining findings. A failed pair needs a fresh scan.
+2. Use `{"project":"store","merge_duplicates":true}` to merge up to ten exact copies. The most important copy survives, with the newest revision breaking ties. Omit the offset. Check `merged`, `failed` and remaining findings. A failed pair needs a fresh scan.
 3. For `possible_conflict`, read both records and check sources. BloodVault flags competing statements about a common subject, some opposing directives and related keys such as `database-old` and `database-new`. These rules can miss contradictions or flag compatible statements. Age alone never resolves a conflict.
 4. Once the evidence identifies the current record, call `supersede_memory` with the finding's `pair` object. `key` and `revision` identify the obsolete entry. `replacement_key` and `replacement_revision` identify the one to retain. Swap both keys and revisions if the older record is correct. Leave unresolved pairs alone.
 
@@ -281,10 +288,12 @@ In `--mcp-agent` mode, call `project_context` with `{}` to discover recent work 
 
 Results include text, task status, source path, client name, update time and revision, newest first. Completed tasks are hidden unless `include_done` is true. The default page size is 12. Set `limit` from 1 to 20 and pass `next_offset` as `offset` for another page. `skipped` counts matching files that could not be verified as managed memories. You can still inspect ordinary indexed files with `read_note`.
 
-Call `remember` to save a `fact`, `decision`, `preference`, `task` or `handoff`. For example, create an open task with the following arguments.
+Call `remember` to save a `fact`, `decision`, `preference`, `task` or `handoff`. Set `importance` to `low`, `normal` or `high`. Reserve high importance for durable constraints that affect future work. New and older unmarked memories default to normal. Omit the field when editing to preserve the existing value. Changing importance alone still requires the current revision. A duplicate response leaves the existing entry unchanged.
+
+For example, create an open task with the following arguments.
 
 ```json
-{"project":"store","kind":"task","key":"verify-import","text":"Verify the imported order count"}
+{"project":"store","kind":"task","key":"verify-import","text":"Verify the imported order count","importance":"high"}
 ```
 
 To finish it, use the exact string revision returned by `remember` or `project_context`.
@@ -299,11 +308,16 @@ To finish it, use the exact string revision returned by `remember` or `project_c
 
 ### Retrieve memories from an agent
 
-Call `recall_memories` with a question or keywords up to 512 UTF-8 bytes. For example, to prioritize work notes linked to a project, use the following arguments.
+Call `recall_memories` with a question or keywords up to 512 UTF-8 bytes. For example, search one project for an import policy and give linked notes extra weight.
 
 ```json
-{"query":"Which database stores customer accounts? #work","context_path":"Projects/Plan.md","limit":5}
+{"query":"How do we handle duplicate order imports?","project":"store","project_only":true,"context_path":"Projects/Plan.md","limit":5}
 ```
+
+- `project` favors matching records while keeping other relevant results eligible. Add `project_only: true` with an explicit project to filter. Managed memories use their verified project. For ordinary notes, use `#project/store` or a nested tag such as `#project/store/orders`. Additional query tags still apply. Project filters organize a shared vault and provide no access control.
+- Without `project`, a context note with a verified project or an unambiguous project tag supplies the preference. The response reports the effective `project`.
+- In agent and proposal modes, local receipts verify the exact saved text before BloodVault applies importance or recency. Verified results include `memory` with the key, kind, project, revision, update time, completion status and importance. Completed managed tasks are excluded unless `include_done` is true. Automatic checkpoints stay in the briefing. Read-only `--mcp` uses the vault alone, so project tags work and receipt-based metadata, boosts and task filtering are unavailable.
+- Each passage must first match the text or meaning. Its `ranking` shows the points contributing to `score`. Links add 90, project matches add up to 120, high importance adds up to 80 and low importance subtracts up to 40. Recency adds up to 40 points from the saved revision time, halving after 14 days. Project, importance and recency carry less weight on weak matches. A score measures relevance within this query and says nothing about factual accuracy.
 
 The optional context path must match an indexed note exactly. It excludes that note and boosts linked matches. The default limit is eight, with one result per note and a maximum of twelve. Each item includes a one-based source line. Scores indicate relative rank within the query. Use `read_note` to verify the surrounding text. The response reports `mode` (`hybrid` or `keywords`), `partial_embeddings` and `truncated` when a ranking or return limit applies. A connected MCP client receives the returned passages and may share them with its provider.
 

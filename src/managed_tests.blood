@@ -67,3 +67,26 @@ test "briefing clips on a character boundary without altering underlying memory"
     assert small.text == "a…" && truncated
     assert full.text == "a📝bc"
 }
+
+test "duplicate consolidation preserves the highest importance and uses recency for ties" {
+    let high = example("critical", "Review the shipment")
+    high.importance = "high"
+    let recent = example("recent", "Review the shipment")
+    let issues = inspect([recent.clone(), high.clone()])
+    assert issues.len() == 1 && issues[0].pair.replacement_key == "critical"
+    recent.importance = "high"
+    assert inspect([recent, high])[0].pair.replacement_key == "recent"
+}
+
+priv fn sample_hit(relevance: i64, reason: str) -> vault.memory.Passage {
+    vault.memory.Passage { path: "Note.md", line: 1, heading: "", text: "", reason: reason.clone(),
+        score: relevance + 240, ranking: vault.memory.Ranking { relevance } }
+}
+
+test "automatic context excludes weak matches even with large metadata boosts" {
+    assert prompt_matches([sample_hit(740, "semantic")]).is_empty()
+    assert prompt_matches([sample_hit(279, "keywords")]).is_empty()
+    assert prompt_matches([sample_hit(940, "semantic")]).len() == 1
+    let chosen = prompt_matches([sample_hit(1054, "hybrid"), sample_hit(1428, "hybrid"), sample_hit(661, "semantic")])
+    assert chosen.len() == 1 && chosen[0].ranking.relevance == 1428
+}

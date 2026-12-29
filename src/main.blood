@@ -1,7 +1,7 @@
 /// BloodVault: `bloodvault [FOLDER]` opens a window, `bloodvault --bench FOLDER` measures without one.
 namespace vault
 
-priv const VERSION: str = "0.12.0"
+priv const VERSION: str = "0.13.0"
 priv const USAGE: str = "usage: bloodvault [FOLDER]\n       bloodvault --bench FOLDER [QUERY ...]\n       bloodvault --mcp FOLDER\n       bloodvault --mcp-propose FOLDER\n       bloodvault --mcp-agent FOLDER\n       bloodvault --session-hook FOLDER PROJECT WORKSPACE\n       bloodvault --version\n"
 
 @derive(Copy, Eq, Show)

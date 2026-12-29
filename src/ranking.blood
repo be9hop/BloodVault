@@ -1,0 +1,88 @@
+/// The caller supplies verified memory metadata from the same saved text
+/// being searched. Ordinary Markdown can still participate via project tags.
+namespace vault.memory
+
+@derive(std.Json)
+pub struct Source {
+    pub project: str
+    pub kind: str
+    pub key: str
+    pub revision: str
+    pub updated: str
+    pub importance: str
+    pub done: bool
+}
+
+pub struct Scope {
+    pub project: str = ""
+    pub project_only: bool = false
+    pub include_done: bool = false
+    pub now_ns: i64 = 0
+    pub sources: Map<str, Source> = []
+}
+
+@derive(std.Json)
+pub struct Ranking {
+    pub relevance: i64 = 0
+    pub link: i64 = 0
+    pub project: i64 = 0
+    pub importance: i64 = 0
+    pub recency: i64 = 0
+}
+
+pub fn priority(importance: str) -> i64 {
+    match importance {
+        "high" => 80
+        "low" => -40
+        _ => 0
+    }
+}
+
+/// Managed revision IDs are UTC nanoseconds. A two-week-old record gets
+/// half the initial bonus. Future and missing timestamps carry no weight.
+priv fn freshness(revision: str, now: i64) -> i64 {
+    if now <= 0 { return 0 }
+    let ns = std.num.parse_u64(revision) ?? return 0
+    if ns == 0 || ns > now.to_u64() { return 0 }
+    let days = (now - ns.to_i64()) / 86400000000000
+    560 / (14 + days)
+}
+
+/// Infer the project only for an unambiguous context. Multiple tags can
+/// point to different projects in a shared reference note.
+priv fn infer(n: vault.index.Note, scope: Scope) -> str {
+    if scope.sources.lookup(n.path) is .Some(source) { return source.project.clone() }
+    let project = ""
+    for raw in n.tags {
+        let tag = vault.scan.fold(raw)
+        if !tag.starts_with("project/") || tag.len() <= 8 { continue }
+        let end = std.bytes.find_byte(tag, 8, tag.len(), '/')
+        let name = tag[8..end]
+        if !project.is_empty() && project != name { return "" }
+        project = name.clone()
+    }
+    project
+}
+
+priv fn in_project(n: vault.index.Note, source: Option<Source>, project: str) -> bool {
+    if project.is_empty() { return false }
+    if source is .Some(s) { return project == s.project }
+    for tag in n.tags { if vault.search.tag_is(tag, "project/$project") { return true } }
+    false
+}
+
+/// Metadata can only boost an already matching passage. Scale its influence
+/// down for weak text matches, before the sentence-model shortlist is cut.
+priv fn adjust(mut p: Passage, source: Option<Source>, project: bool, linked: bool, now: i64) {
+    let r = Ranking { relevance: p.score }
+    let strength = std.num.min(p.score, 640)
+    if project { r.project = 120 * strength / 640 }
+    if linked { r.link = 90 }
+    if source is .Some(s) {
+        r.importance = priority(s.importance) * strength / 640
+        r.recency = freshness(s.revision, now) * strength / 640
+        p.memory = .Some(s.clone())
+    }
+    p.score += r.project + r.link + r.importance + r.recency
+    p.ranking = move r
+}

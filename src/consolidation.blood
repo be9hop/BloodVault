@@ -81,15 +81,22 @@ priv fn inspect(items: Vec<Entry>) -> Vec<Finding> {
     let topics: Map<str, u64> = Map.new()
     let keys: Map<str, u64> = Map.new()
     let out: Vec<Finding> = []
+    // Retain the highest importance of identical copies, newest on ties.
     for i in 0..items.len() {
         let e = items[i]
         if !durable(e.kind) { continue }
         let content = "${e.kind}/${e.text.trim()}"
-        if exact.lookup(content) is .Some(at) {
+        if exact.lookup(content) is .Some(at) && vault.memory.priority(items[at].importance) >= vault.memory.priority(e.importance) { continue }
+        exact.insert(move content, i)
+    }
+    for i in 0..items.len() {
+        let e = items[i]
+        if !durable(e.kind) { continue }
+        let content = "${e.kind}/${e.text.trim()}"
+        if exact.lookup(content) is .Some(at) && at != i {
             out.push(finding(e, items[at], "duplicate"))
             continue
         }
-        exact.insert(move content, i)
         let topic = "${e.kind}/${subject(e)}"
         let key = "${e.kind}/${base_key(e.key)}"
         let related = topics.lookup(topic) ?? (keys.lookup(key) ?? i)

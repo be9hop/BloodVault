@@ -1,0 +1,78 @@
+namespace vault.memory
+
+priv fn record(project: str, revision: str, importance: str = "normal") -> Source {
+    Source { project: project.clone(), revision: revision.clone(), importance: importance.clone(),
+        key: "policy", kind: "decision", updated: "", done: false }
+}
+
+test "freshness decays from a verified revision and ignores invalid clocks" {
+    let day: i64 = 86400000000000
+    let now = 100 * day
+    assert freshness("$now", now) == 40
+    assert freshness("${now - 14 * day}", now) == 20
+    assert freshness("${now - 80 * day}", now) < 10
+    for bad in ["", "0", "x", "${now + 1}", "18446744073709551615"] { assert freshness(bad, now) == 0 }
+}
+
+test "only matching passages get ranking signals and each component is accounted for" {
+    provide { Model } {
+        let ix = vault.index.build([
+            vault.index.Note.new("Old.md", "release plan"),
+            vault.index.Note.new("Recent.md", "release plan"),
+            vault.index.Note.new("High.md", "release plan"),
+            vault.index.Note.new("Unrelated.md", "tulips"),
+            vault.index.Note.new("Weak.md", "release only"),
+        ], [])
+        let s = Scope { now_ns: 8640000000000000 }
+        s.sources.insert("Old.md", record("store", "1"))
+        s.sources.insert("Recent.md", record("store", "${s.now_ns}"))
+        s.sources.insert("High.md", record("other", "1", "high"))
+        s.sources.insert("Weak.md", record("store", "${s.now_ns}", "high"))
+        s.sources.insert("Unrelated.md", record("store", "${s.now_ns}", "high"))
+        let wide = recall(ix, "release plan", "", 8, false, s)
+        assert wide.items.len() == 4
+        assert wide.items[0].path == "High.md" && wide.items[0].ranking.importance == 80
+        assert wide.items[1].path == "Recent.md" && wide.items[2].path == "Old.md"
+        s.project = "store"
+        let hits = recall(ix, "release plan", "", 8, false, s)
+        assert hits.items[0].path == "Recent.md" && hits.items[0].ranking.project == 120
+        assert hits.items[3].path == "Weak.md"
+        for p in hits.items {
+            let r = p.ranking
+            assert p.score == r.relevance + r.project + r.recency + r.importance + r.link
+        }
+        s.project_only = true
+        assert recall(ix, "release plan", "", 8, false, s).items.len() == 3
+    }
+}
+
+test "project context is unambiguous and strict scope intersects ordinary tag filters" {
+    provide { Model } {
+        let ix = vault.index.build([
+            vault.index.Note.new("A.md", "quota #project/app2 #policy"),
+            vault.index.Note.new("B.md", "quota #project/app/data #policy"),
+            vault.index.Note.new("C.md", "quota #project/app"),
+            vault.index.Note.new("Context.md", "#project/app [[C]]"),
+            vault.index.Note.new("Shared.md", "#project/app #project/app2"),
+        ], [])
+        let r = recall(ix, "quota", "Context.md", 8, false)
+        assert r.project == "app" && r.items[0].path == "C.md"
+        assert r.items[0].ranking.link == 90 && r.items[1].path == "B.md"
+        assert recall(ix, "quota", "Shared.md", 8, false).project.is_empty()
+        let scope = Scope { project: "app", project_only: true }
+        let narrow = recall(ix, "quota #policy", "", 8, false, scope)
+        assert narrow.items.len() == 1 && narrow.items[0].path == "B.md"
+    }
+}
+
+test "priority is applied before the 32 candidate cutoff" {
+    provide { Model } {
+        let notes: Vec<vault.index.Note> = []
+        for i in 0..40 { notes.push(vault.index.Note.new("A$i.md", "migration")) }
+        notes.push(vault.index.Note.new("Z.md", "migration"))
+        let s = Scope {}
+        s.sources.insert("Z.md", record("store", "1", "high"))
+        let r = recall(vault.index.build(move notes, []), "migration", "", 1, false, s)
+        assert r.truncated && r.items[0].path == "Z.md"
+    }
+}

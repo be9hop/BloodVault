@@ -17,11 +17,14 @@ pub struct Passage {
     pub text: str
     pub reason: str
     pub score: i64
+    pub ranking: Ranking = Ranking {}
+    pub memory: Option<Source> = .None
 }
 
 @derive(std.Json)
 pub struct Result {
     pub mode: str = "keywords"
+    pub project: str = ""
     pub items: Vec<Passage> = []
     pub truncated: bool = false
     pub partial_embeddings: bool = false
@@ -133,7 +136,7 @@ priv fn best(q: Query, n: vault.index.Note, linked: bool, quota: u64, mut partia
                         left -= 1
                     } else { partial = true }
                 }
-                let score = exact + sim + if linked { 90 } else { 0 }
+                let score = exact + sim
                 if score > high {
                     high = score
                     let reason = if exact > 0 { "keywords" } else { "semantic" }
@@ -151,10 +154,13 @@ priv fn best(q: Query, n: vault.index.Note, linked: bool, quota: u64, mut partia
     winner
 }
 
-priv fn ranked(ix: vault.index.Index, q: Query, context: u32, limit: u64) -> Result needs { Model } {
+priv fn ranked(ix: vault.index.Index, q: Query, context: u32, limit: u64, scope: Scope) -> Result needs { Model } {
     let out = Result {}
     if q.handle != 0 { out.mode = "hybrid" }
     let pool: Vec<Candidate> = []
+    let project = if !scope.project.is_empty() || context == vault.index.NONE { scope.project.clone() }
+        else { infer(ix.notes[context.to_u64()], scope) }
+    out.project = project.clone()
     // Distribute the vector budget by note so late paths can compete.
     // Literal matches remain eligible even past a note's vector budget.
     let quota = std.num.max(8u64, 200000 / std.num.max(1u64, ix.len()))
@@ -162,10 +168,18 @@ priv fn ranked(ix: vault.index.Index, q: Query, context: u32, limit: u64) -> Res
         if i.to_u32() == context || !matches(ix.notes[i], q.tags) { continue }
         if ix.notes[i].path.starts_with("Agent Memory/") && ix.notes[i].text.starts_with("---\nbloodvault_revision: ") &&
            ix.notes[i].text[0..vault.scan.body_start(ix.notes[i].text)].contains("\nbloodvault_superseded: true\n") { continue }
+        let source = scope.sources.lookup(ix.notes[i].path)
+        if source is .Some(s) {
+            if s.done && !scope.include_done { continue }
+            if s.kind == "handoff" && s.key == "auto-checkpoint" { continue }
+        }
+        let same = in_project(ix.notes[i], source, project)
+        if scope.project_only && !same { continue }
         let linked = context != vault.index.NONE && (ix.notes[i].to.contains(context) || ix.notes[context.to_u64()].to.contains(i.to_u32()))
         if best(q, ix.notes[i], linked, quota, mut out.partial_embeddings) is .Some(c) && (c.literal > 0 || c.similarity >= 420) {
             let candidate = c.clone()
             if ix.notes[i].name_fold == q.phrase { candidate.passage.score += 500 }
+            adjust(mut candidate.passage, source, same, linked, scope.now_ns)
             pool.push(move candidate)
         }
     }
@@ -181,6 +195,7 @@ priv fn ranked(ix: vault.index.Index, q: Query, context: u32, limit: u64) -> Res
         if c.literal == 0 && c.similarity < 560 && sentence < 430 { continue }
         let p = c.passage.clone()
         p.score += sentence / 2
+        p.ranking.relevance += sentence / 2
         if c.literal > 0 && c.similarity >= 500 { p.reason = "hybrid" }
         if c.linked { p.reason.push(" + link") }
         out.items.push(move p)
@@ -194,7 +209,7 @@ priv fn ranked(ix: vault.index.Index, q: Query, context: u32, limit: u64) -> Res
     out
 }
 
-pub fn recall(ix: vault.index.Index, raw: str, context_path: str = "", limit: u64 = 8, semantic: bool = true) -> Result needs { Model } {
+pub fn recall(ix: vault.index.Index, raw: str, context_path: str = "", limit: u64 = 8, semantic: bool = true, scope: Scope = Scope {}) -> Result needs { Model } {
     if raw.len() > 512 || limit == 0 || limit > 12 { return Result {} }
     let parsed = vault.search.parse(raw)
     let phrase = std.text.join(parsed.terms, " ")
@@ -204,7 +219,7 @@ pub fn recall(ix: vault.index.Index, raw: str, context_path: str = "", limit: u6
     let handle: u64 = if semantic { Model.open(phrase) } else { 0 }
     defer Model.close(handle)
     let q = Query { handle, phrase: move phrase, terms: keywords(parsed.terms), tags: parsed.tags.clone() }
-    ranked(ix, q, context, limit)
+    ranked(ix, q, context, limit, scope)
 }
 
 /// Seed related-note search from the saved title and first prose line.

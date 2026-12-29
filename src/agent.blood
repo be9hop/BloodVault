@@ -8,7 +8,14 @@ priv struct Query { query: str }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct Recall { query: str, context_path: str = "", limit: u64 = 8 }
+priv struct Recall {
+    query: str
+    context_path: str = ""
+    limit: u64 = 8
+    project: str = ""
+    project_only: bool = false
+    include_done: bool = false
+}
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -42,8 +49,8 @@ priv fn tool(name: str, description: str, schema: str, readonly: bool = true) ->
 
 priv fn catalog(proposals: bool, automatic: bool) -> mcp.Catalog fails { mcp.Error } {
     let tools: Vec<mcp.Tool> = [
-        tool("recall_memories", "Retrieve saved passages by meaning and keywords, with one-based lines and source paths. Optional #tags filter notes. An exact context_path boosts linked notes and excludes itself. Scores are relative, not probabilities.",
-            r#"{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":512},"context_path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":12}},"required":["query"],"additionalProperties":false}"#)?,
+        tool("recall_memories", "Retrieve saved passages by meaning and keywords, with one-based lines and source paths. Pass project to favor matching records, or add project_only=true to restrict results. Use #tags as filters. context_path favors linked notes and excludes itself. Managed memories with verified local state include importance and recency scores. include_done restores completed tasks.",
+            r#"{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":512},"context_path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":12},"project":{"type":"string","minLength":1,"maxLength":64},"project_only":{"type":"boolean"},"include_done":{"type":"boolean"}},"required":["query"],"additionalProperties":false}"#)?,
         tool("search_notes", "Search note names, text and tags. Returns paths and matching lines.",
             r#"{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":512}},"required":["query"],"additionalProperties":false}"#)?,
         tool("read_note", "Read an exact vault-relative .md path. Optionally specify a heading or ^block.",
@@ -54,18 +61,18 @@ priv fn catalog(proposals: bool, automatic: bool) -> mcp.Catalog fails { mcp.Err
             r#"{"type":"object","properties":{},"additionalProperties":false}"#)?
     ]
     if automatic {
-        tools.push(tool("start_session", "Resume a project. Returns latest handoff, automatic checkpoint, open tasks, recent memories and consolidation findings. Use project_context for full text when truncated.",
-            r#"{"type":"object","properties":{"project":{"type":"string","minLength":1,"maxLength":64}},"required":["project"],"additionalProperties":false}"#)?)
+        tools.push(tool("start_session", "Resume a project. Supply query describing the current task to rank relevant active project memories alongside the handoff, checkpoint, open tasks, recent memories and consolidation findings. Use project_context for full text when truncated.",
+            r#"{"type":"object","properties":{"project":{"type":"string","minLength":1,"maxLength":64},"query":{"type":"string","minLength":1,"maxLength":512}},"required":["project"],"additionalProperties":false}"#)?)
         tools.push(tool("end_session", "Save the latest handoff. Use the revision of handoff/latest from start_session if present. Include progress, blockers and next steps within 4096 UTF-8 bytes including headings.",
             r#"{"type":"object","properties":{"project":{"type":"string","minLength":1,"maxLength":64},"progress":{"type":"string"},"blockers":{"type":"string"},"next_steps":{"type":"string"},"revision":{"type":"string"}},"required":["project","progress"],"additionalProperties":false}"#, false)?)
-        tools.push(tool("consolidate_memories", "Scan one project for exact duplicates and possible conflicts. Inspect both entries with project_context. Set merge_duplicates=true to redirect up to ten exact duplicates to their newest copy. Possible conflicts are never automatically resolved.",
+        tools.push(tool("consolidate_memories", "Scan one project for exact duplicates and possible conflicts. Inspect both entries with project_context. Set merge_duplicates=true to redirect up to ten exact duplicates to their most important copy, newest on ties. Possible conflicts are never automatically resolved.",
             r#"{"type":"object","properties":{"project":{"type":"string","minLength":1,"maxLength":64},"merge_duplicates":{"type":"boolean"},"offset":{"type":"integer","minimum":0}},"required":["project"],"additionalProperties":false}"#, false)?)
         tools.push(tool("supersede_memory", "Retire a verified outdated record in favor of a current one. Requires both active revisions in the same project and kind. Preserves history and leaves a redirect. Never infer truth from recency alone.",
             r#"{"type":"object","properties":{"project":{"type":"string","minLength":1,"maxLength":64},"kind":{"type":"string","enum":["decision","preference","fact"]},"key":{"type":"string","minLength":1,"maxLength":64},"revision":{"type":"string"},"replacement_key":{"type":"string","minLength":1,"maxLength":64},"replacement_revision":{"type":"string"}},"required":["project","kind","key","revision","replacement_key","replacement_revision"],"additionalProperties":false}"#, false)?)
         tools.push(tool("project_context", "List active agent memories, handoffs and open tasks, newest first. Filter by project, kind or key. Omit project to discover recent work. Page with offset and limit (1–20).",
             r#"{"type":"object","properties":{"project":{"type":"string"},"kind":{"type":"string"},"key":{"type":"string"},"include_done":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":20}},"additionalProperties":false}"#)?)
-        tools.push(tool("remember", "Save a fact, preference, decision, task or handoff immediately. Use stable lowercase project and key slugs. To revise, supply the current revision from project_context. For tasks use one line and done=true when finished. Identical retries are safe. A duplicate returns the existing path and revision. Use the key from that path.",
-            r#"{"type":"object","properties":{"project":{"type":"string"},"kind":{"type":"string","enum":["decision","preference","fact","task","handoff"]},"key":{"type":"string"},"text":{"type":"string","maxLength":4096},"revision":{"type":"string"},"done":{"type":"boolean"}},"required":["project","kind","key","text"],"additionalProperties":false}"#, false)?)
+        tools.push(tool("remember", "Save a fact, preference, decision, task or handoff immediately. Use stable lowercase project and key slugs. Optional importance is low, normal or high. It persists across edits. To revise, supply the current revision from project_context. For tasks use one line and done=true when finished. Identical retries are safe. A duplicate returns the existing path and revision. Use the key from that path.",
+            r#"{"type":"object","properties":{"project":{"type":"string"},"kind":{"type":"string","enum":["decision","preference","fact","task","handoff"]},"key":{"type":"string"},"text":{"type":"string","maxLength":4096},"revision":{"type":"string"},"done":{"type":"boolean"},"importance":{"type":"string","enum":["low","normal","high"]}},"required":["project","kind","key","text"],"additionalProperties":false}"#, false)?)
     }
     if proposals {
         tools.push(tool("propose_change", "Queue one change for human review in BloodVault. Never applies it. Create in Inbox, append verbatim, or replace one exact unique before passage. Use LF, up to 4096 UTF-8 bytes per text field.",
@@ -74,6 +81,15 @@ priv fn catalog(proposals: bool, automatic: bool) -> mcp.Catalog fails { mcp.Err
             r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#)?)
     }
     mcp.Catalog.new(tools: move tools)?
+}
+
+priv fn valid_query(text: str) -> bool {
+    text.len() <= 512 && !std.text.join(vault.search.parse(text).terms, " ").trim().is_empty()
+}
+
+priv fn source_info(e: Entry) -> vault.memory.Source {
+    vault.memory.Source { project: e.project.clone(), kind: e.kind.clone(), key: e.key.clone(), revision: e.revision.clone(),
+        updated: e.updated.clone(), importance: e.importance.clone(), done: e.done }
 }
 
 priv fn exact(ix: vault.index.Index, path: str) -> Option<u32> {
@@ -146,7 +162,8 @@ priv fn handle(root: str, identity: std.sys.FileId, history: str, client: str, a
     if automatic && call.name == "start_session" {
         let a = call.decode<Start>() catch { _ => return .error("Expected project") }
         if !slug(a.project) { return .error("Invalid project") }
-        let brief = briefing(history, root, a.project) catch { _ => return .error("Could not load session") }
+        if !a.query.is_empty() && !valid_query(a.query) { return .error("Use up to 512 bytes with at least one search term") }
+        let brief = briefing(history, root, a.project, a.query) catch { _ => return .error("Could not load session") }
         return mcp.Tool.Result.text(std.json.encode(brief))
     }
     if automatic && call.name == "end_session" {
@@ -178,12 +195,23 @@ priv fn handle(root: str, identity: std.sys.FileId, history: str, client: str, a
     }
     let got = vault.disk.load(root) catch { _ => return .error("Could not read this vault") }
     if call.name == "recall_memories" {
-        let args = call.decode<Recall>() catch { _ => return .error("Expected query and optional context_path and limit") }
-        if args.query.len() > 512 || vault.search.parse(args.query).terms.is_empty() || args.limit < 1 || args.limit > 12 {
+        let args = call.decode<Recall>() catch { _ => return .error("Invalid recall arguments") }
+        if (args.project_only || !args.project.is_empty()) && !slug(args.project) { return .error("Use a valid project for scoped recall") }
+        if !valid_query(args.query) || args.limit < 1 || args.limit > 12 {
             return .error("Use up to 512 bytes of query text and a limit from 1 to 12")
         }
         if !args.context_path.is_empty() && exact(got.index, args.context_path).is_none() { return .error("Context note not found") }
-        return mcp.Tool.Result.text(std.json.encode(vault.memory.recall(got.index, args.query, args.context_path, args.limit)))
+        let scope = vault.memory.Scope { project: args.project.clone(), project_only: args.project_only,
+            include_done: args.include_done, now_ns: std.sys.Clock.wall().ns }
+        if !history.is_empty() {
+            let dir = vault.approvals.location(history, root) catch { _ => return .error("Memory state unavailable") }
+            for note in got.index.notes {
+                if entry(dir, note.path, note.text) is .Some(e) && !e.superseded {
+                    scope.sources.insert(note.path.clone(), source_info(e))
+                }
+            }
+        }
+        return mcp.Tool.Result.text(std.json.encode(vault.memory.recall(got.index, args.query, args.context_path, args.limit, true, scope)))
     }
     if !history.is_empty() && call.name == "propose_change" {
         let args = call.decode<Change>() catch { _ => return .error("Expected action, path, text and optional before") }

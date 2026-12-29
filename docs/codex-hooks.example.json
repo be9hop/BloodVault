@@ -12,6 +12,18 @@
         ]
       }
     ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"/Users/YOUR_NAME/Applications/BloodVault.app/Contents/MacOS/BloodVault\" --session-hook \"/Users/YOUR_NAME/Documents/Agent Notes\" store \"/Users/YOUR_NAME/Code/store\"",
+            "timeout": 10,
+            "additionalContextLimit": 2000
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [
