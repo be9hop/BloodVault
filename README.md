@@ -17,7 +17,9 @@ A native app for folders of Markdown notes, written in [Blood](https://github.co
 
 ## What it does
 
-BloodVault reads every note in a folder into memory when it opens. Search, backlinks and tags come from that index, so they cover the whole vault from the first keystroke.
+BloodVault reads the folder in the background. Once indexing finishes, search, backlinks and tags cover the whole vault. Picture decoding and resizing also run in the background.
+
+BloodVault watches the folder while you work. Notes with no unsaved edits follow changes on disk. Edited tabs keep your text, and saving checks for conflicts. Press `F5` to rescan manually.
 
 ![Search over 5,000 notes](docs/search.png)
 
@@ -69,9 +71,18 @@ All of it is drawn by the app itself, with no web view.
 
 ![Formulas, highlighted code, a pie chart and a bar chart](docs/charts.png)
 
-Formulas are written in TeX, between `$` in a line or between `$$` on their own: fractions, roots, powers, subscripts, sums, Greek letters and the usual signs. Matrices and other environments stay as code, and a price such as `$5` stays a price.
+Write TeX between `$` in a line or between `$$` on their own. Formulas support fractions, roots, powers, subscripts, sums, Greek letters, set and logic symbols, and functions such as `\coth` and `\limsup`. Use `\mathbb{R}` for ℝ. The other supported blackboard letters are N, Z, Q, C, P and H. Matrices and other environments stay as code, and a price such as `$5` stays a price.
 
-Mermaid `pie` and `xychart-beta` blocks become charts.
+Mermaid `pie` and `xychart-beta` blocks become charts. Simple `sequenceDiagram` blocks support participants, aliases, automatic numbering, self-calls and solid or dashed messages (`->`, `-->`, `->>`, `-->>`). A diagram with unsupported steps such as loops or activations stays visible as code.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant E as Editor
+    E->>Vault: Save note
+    Vault->>Vault: Check disk version
+    Vault-->>E: Saved
+```
 
 The same note in the light theme:
 
@@ -133,13 +144,15 @@ So far the one tried with its real released code is [Sort and Permute lines](htt
 | `Ctrl+R`, `F5` | Read the folder again |
 | `Ctrl+Shift+O` | Open another folder |
 
-`Ctrl` with a click, or the middle button, opens a link or a result in a new tab. On a Mac, read `Cmd` for `Ctrl`.
+`Ctrl` with a click, or the middle button, opens a link or a result in a new tab. On a Mac, read `Cmd` for `Ctrl`. Go back and forward with `Cmd+[` and `Cmd+]`. In the editor, `Cmd+Left/Right` moves to the ends of a line and `Cmd+Up/Down` to the ends of the document. Use `Option+Left/Right` to move by word and `Option+Backspace/Delete` to delete by word. Hold `Shift` while moving to select text.
 
 ## Download
 
 Get `bloodvault.exe` from the [latest release](https://github.com/DevModee/BloodVault/releases/latest) and run it. There is no installer. It needs 64-bit Windows and nothing else installed. The file is not signed, so SmartScreen may warn the first time. Its SHA-256 is in the release.
 
-The same release has builds for Linux (x86_64, glibc 2.38 or newer, Vulkan) and macOS (Apple Silicon, 15 or newer, not signed). They are experimental: CI builds them and they pass the tests, but nobody has used them by hand yet. Each one has a `README.txt` with how to run it. On Linux the folder picker and web links do not work yet, so give the folder on the command line.
+The same release has builds for Linux (x86_64, glibc 2.38 or newer, Vulkan) and macOS (Apple Silicon, 15 or newer, not signed). They are experimental: CI builds them and they pass the tests, but nobody has used them by hand yet. Each one has a `README.txt` with how to run it.
+
+When building this branch on Linux, install Zenity or KDialog for the folder picker and `xdg-open` (xdg-utils) or `gio` for HTTP and HTTPS links. BloodVault looks for these helpers in `/usr/bin`. You can also pass the folder on the command line.
 
 ## Build
 
@@ -196,11 +209,11 @@ Only `http` and `https` links open, in your browser. `javascript:`, `file:` and 
 
 ## Limits
 
-- Not here yet: sync, canvas files and Mermaid diagrams other than flowcharts, pies and `xychart-beta`.
+- Sync and canvas files are still missing. Mermaid support covers flowcharts, simple sequences, pies and `xychart-beta`.
 - Most Obsidian plugins do not run. Only commands that edit the open note do, and there is no browser inside.
 - Formulas cover the everyday part of TeX, not all of it.
-- Changes made by other programs are read when the window gets the focus back, or with `F5`. Saving checks the file on disk every time.
-- Reading a large folder again and opening very large pictures happen on the window's thread, so it can pause for a moment.
+- If the operating system cannot watch every directory, BloodVault checks for changes about every 15 seconds. Returning to the window also triggers a refresh.
+- Moving folders and rewriting links still run on the window thread and can pause the app in a large vault.
 - The graph draws up to a few thousand links one by one. In a larger vault it draws a sample of them, and all the links of the point under the pointer.
 - Windows x64 is the build in daily use. The Linux and macOS builds are experimental.
 - Blood itself is before 1.0 and calls its Windows UI experimental.

@@ -57,3 +57,23 @@ test "a wide chart is shrunk to the column" {
     let d = drawn("graph LR\nA[a long name here]-->B[another long name]-->C[and one more of them]-->D[the last one]", 300.0)
     assert d.w <= 300.01 && d.size < 13.5 && !d.words.is_empty()
 }
+
+test "sequence lifelines, aliases, return arrows and self calls fit the column" {
+    let d = drawn("sequenceDiagram\n  autonumber\n  participant C as Client\n  C->>Server: GET: /notes\n  Server->>Server: Read\n  Server-->>C: OK", 220.0)
+    assert d.tris.len() == 3 && d.words.len() == 5 && d.w <= 220.1
+    let (a, _) = spot(d, "Client")
+    let (b, _) = spot(d, "Server")
+    assert a > 0.0 && b > a
+    let (_, y) = spot(d, "1. GET: /notes")
+    let (_, z) = spot(d, "3. OK")
+    assert y > 0.0 && z > y
+    for w in d.words { assert w.x >= 0.0 && w.x + w.w <= d.w + 0.1 }
+}
+
+test "invalid or unsupported sequences stay as code" {
+    for line in ["A->>B", "A->>: bad", "loop ten times\nA->>B: hi\nend", "A->>+B: activate", "A->B: "] {
+        assert drawn("sequenceDiagram\n$line").words.is_empty()
+    }
+    let many = "A->>B: hello\n".repeat(70)
+    assert drawn("sequenceDiagram\n$many").words.is_empty()
+}

@@ -242,8 +242,13 @@ priv fn keys(s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
     v.key(.F(3), shift, .FindNext(true))
     v.key(.Tab, ctrl, .NextTab(false))
     v.key(.Tab, ui.Mods { cmd: true, shift: true }, .NextTab(true))
-    v.key(.Left, alt, .Back)
-    v.key(.Right, alt, .Forward)
+    if s.mac {
+        v.key(.Char('['), ctrl, .Back)
+        v.key(.Char(']'), ctrl, .Forward)
+    } else {
+        v.key(.Left, alt, .Back)
+        v.key(.Right, alt, .Forward)
+    }
     if !s.tabs.is_empty() && s.tabs[s.active].mode != .Write && s.palette is .None && s.dialog is .None {
         v.key(.Char('c'), ctrl, .ReadCopy)
         v.key(.Char('a'), ctrl, .ReadAll)
@@ -272,7 +277,7 @@ priv fn welcome(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
         } else {
             v.text("text", "Open a folder of Markdown notes. Files stay where they are.", text)
             v.button_box("open", "Open folder", fixed(150.0), fixed(38.0), button, .PickFolder)
-            v.text("hint", "Ctrl+O", text)
+            v.text("hint", s.key_name("Ctrl+O"), text)
         }
     }
 }
@@ -417,7 +422,7 @@ priv fn center(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
             let text = v.style(ui.Style { font: ui.Font.sized(14.0, 0), color: .Some(rgb(th.muted)) })
             v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
                 v.text("a", if s.ix.len() == 0 { "This folder has no Markdown notes yet" } else { "No note is open" }, text)
-                v.text("b", "Ctrl+K to search, Ctrl+N for a new note", text)
+                v.text("b", "${s.key_name("Ctrl+K")} to search, ${s.key_name("Ctrl+N")} for a new note", text)
             }
         } else {
             toolbar(th, s, mut v)
@@ -1106,7 +1111,8 @@ priv fn editor(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>, w: f
     let dragging = s.drag
     let listed = s.suggest is .Some(_)
     let shape = s.pointer
-    v.on_input { move e => typed(move e, dragging, listed, shape) }
+    let mac = s.mac
+    v.on_input { move e => typed(move e, dragging, listed, shape, mac) }
     v.describe_click_label("Note text")
 }
 
@@ -1239,7 +1245,8 @@ priv fn writer(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>, w: f
     let dragging = s.drag
     let listed = s.suggest is .Some(_)
     let shape = s.pointer
-    v.on_input { move e => typed(move e, dragging, listed, shape) }
+    let mac = s.mac
+    v.on_input { move e => typed(move e, dragging, listed, shape, mac) }
     v.describe_click_label("Note text")
 }
 
@@ -1330,7 +1337,7 @@ priv fn source_row(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>, 
 priv fn go(motion: vault.edit.Motion, extend: bool) -> ui.Reply<vault.app.Msg> { .Send(.Edit(.Go { motion, extend })) }
 
 /// What a key, a character or the mouse does in the editor. App shortcuts pass through.
-priv fn typed(move e: ui.InputEvent, dragging: bool, listed: bool, shape: u8) -> ui.Reply<vault.app.Msg> {
+priv fn typed(move e: ui.InputEvent, dragging: bool, listed: bool, shape: u8, mac: bool) -> ui.Reply<vault.app.Msg> {
     let shift = e.mods.shift
     let ctrl = e.mods.cmd
     match e.kind {
@@ -1341,7 +1348,26 @@ priv fn typed(move e: ui.InputEvent, dragging: bool, listed: bool, shape: u8) ->
         .Wheel { dx: _, dy, precise: _ } => .Send(.Scroll { area: .Edit, by: dy })
         .Text(text) => if ctrl || text.is_empty() { .Pass } else { .Send(.Edit(.Insert(text.clone()))) }
         .Key { key, repeat: _ } => {
-            if e.mods.opt || e.mods.ctrl { return .Pass }
+            if e.mods.ctrl { return .Pass }
+            if mac && ctrl && !e.mods.opt {
+                match key {
+                    .Left => return go(.RowStart, shift)
+                    .Right => return go(.RowEnd, shift)
+                    .Up => return go(.Start, shift)
+                    .Down => return go(.End, shift)
+                    _ => {}
+                }
+            }
+            if e.mods.opt {
+                if !mac || ctrl { return .Pass }
+                return match key {
+                    .Left => go(.WordLeft, shift)
+                    .Right => go(.WordRight, shift)
+                    .Backspace => .Send(.Edit(.Backspace(true)))
+                    .Delete => .Send(.Edit(.Delete(true)))
+                    _ => .Pass
+                }
+            }
             if listed && !ctrl && !shift {
                 match key {
                     .Up => return .Send(.SuggestStep(-1))
@@ -1493,7 +1519,7 @@ priv fn status(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
             let w = v.measure_text(label, font)
             put(mut v, label, right - w, h / 2.0, w, 12.0, 0, th.muted)
             right -= w + 20.0
-            let state = if s.tabs[t].read_only { "Read-only" } else if s.tabs[t].held && s.tabs[t].dirty { "Not saved, press Ctrl+S" } else if s.tabs[t].dirty { "Unsaved" } else { "Saved" }
+            let state = if s.tabs[t].read_only { "Read-only" } else if s.tabs[t].held && s.tabs[t].dirty { "Not saved, press ${s.key_name("Ctrl+S")}" } else if s.tabs[t].dirty { "Unsaved" } else { "Saved" }
             let sw = v.measure_text(state, font)
             put(mut v, state, right - sw, h / 2.0, sw, 12.0, 0, if s.tabs[t].dirty { th.link } else { th.muted })
             right -= sw + 20.0

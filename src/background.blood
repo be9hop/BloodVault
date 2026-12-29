@@ -1,0 +1,188 @@
+/// Only the window owns State. One outstanding request bounds memory to one
+/// extra index or one decoded image, even during a burst of file events.
+namespace vault.work
+
+pub struct Queue {
+    load: Option<str> = .None
+    refresh: bool = false
+    pictures: Vec<str> = []
+    epoch: u64 = 0
+    active: Option<Request> = .None
+    poll_at: u64 = 0
+}
+
+pub enum Operation { Load, Refresh, Picture { path: str }, Poll }
+pub struct Request {
+    root: str
+    op: Operation
+    rev: u64
+}
+
+pub struct Pixels {
+    stamp: Option<std.sys.Stat>
+    w: u64 = 0
+    h: u64 = 0
+    k: u64 = 1
+    bytes: Vec<u8> = []
+    error: str = ""
+}
+
+pub enum Reply {
+    Index { got: vault.disk.Loaded }
+    Failed { why: str }
+    Image { pixels: Pixels }
+    Events { changed: bool }
+}
+
+pub fn Queue.check_epoch(mut q: Queue, s: vault.app.State) {
+    if q.epoch != s.pic_epoch {
+        q.epoch = s.pic_epoch
+        q.pictures.clear()
+    }
+}
+
+priv fn Queue.next(mut q: Queue, s: vault.app.State, poll: bool) -> Option<Request> {
+    q.check_epoch(s)
+    if q.load is .Some(root) {
+        let path = root.clone()
+        q.load = .None
+        return .Some(Request { root: path, op: .Load, rev: s.ix_rev })
+    }
+    if s.root.is_empty() { return .None }
+    if q.refresh {
+        q.refresh = false
+        return .Some(Request { root: s.root.clone(), op: .Refresh, rev: s.ix_rev })
+    }
+    if poll { return .Some(Request { root: s.root.clone(), op: .Poll, rev: 0 }) }
+    if q.pictures.try_remove(0) is .Some(path) {
+        return .Some(Request { root: s.root.clone(), op: .Picture(path.clone()), rev: s.pic_epoch })
+    }
+    .None
+}
+
+priv fn execute(req: Request) -> Reply needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    match req.op {
+        .Picture(path) => .Image(decode(req.root, path))
+        .Poll => .Events(false)
+        _ => {
+            let got = vault.disk.load(req.root) catch {
+                std.sys.IoError { kind, path: _ } => return .Failed("$kind")
+            }
+            .Index(move got)
+        }
+    }
+}
+
+priv fn accept(mut s: vault.app.State, host: u64, mut q: Queue, req: Request, move reply: Reply) needs { std.sys.Fs, std.sys.Env, ui.WindowHost, vault.plugins.Js } {
+    if req.op is .Load {
+        if q.load.is_some() { return }
+        s.loading = false
+        // The worker detached from the previous vault. Catch up on any missed
+        // events if the new folder is unreadable or the user kept editing.
+        if req.root != s.root && !s.root.is_empty() && (s.dirty_tabs() > 0 || reply is .Failed(_)) {
+            q.refresh = true
+        }
+        if req.root != s.root && s.dirty_tabs() > 0 {
+            s.say("Save your changes before opening another folder", true)
+            return
+        }
+    } else if req.root != s.root { return }
+    match move reply {
+        .Index(got) => {
+            // A local write overtook the scan. Retry against the new disk state.
+            if req.root == s.root && req.rev != s.ix_rev {
+                if req.op is .Load { q.load = .Some(req.root.clone()); s.loading = true }
+                else { q.refresh = true }
+                return
+            }
+            if req.op is .Load { install(mut s, req.root, move got) }
+            else { reconcile(mut s, move got) }
+        }
+        .Failed(why) => if req.op is .Load { s.say("That folder could not be read: $why", true) }
+        .Image(p) => if req.rev == s.pic_epoch && req.op is .Picture(path) { upload(mut s, path, host, p) }
+        .Events(changed) => if changed { q.refresh = true }
+    }
+}
+
+priv fn drain(mut s: vault.app.State, host: u64, mut q: Queue) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js } {
+    for slot in std.mem.replace(mut s.dropped, []) { let _ = ui.WindowHost.release_image(host, slot) }
+    let dirty = !s.jobs.is_empty()
+    while !s.jobs.is_empty() {
+        let jobs = std.mem.replace(mut s.jobs, [])
+        for job in move jobs { one(mut s, move job, host, mut q) }
+    }
+    dirty
+}
+
+/// Deterministic driver for headless callers.
+pub fn run(mut s: vault.app.State, host: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js } {
+    let q = Queue {}
+    let dirty = drain(mut s, host, mut q)
+    while q.next(s, false) is .Some(req) {
+        accept(mut s, host, mut q, req, execute(req))
+        let _ = drain(mut s, host, mut q)
+    }
+    dirty
+}
+
+pub fn Queue.busy(q: Queue) -> bool { q.active.is_some() }
+
+pub fn pump(mut s: vault.app.State, host: u64, mut q: Queue, inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Reply>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js } {
+    let dirty = drain(mut s, host, mut q)
+    if outbox.try_recv() is .Ok(reply) && q.active is .Some(req) {
+        if !(req.op is .Poll) { dirty = true }
+        accept(mut s, host, mut q, req, move reply)
+        q.active = .None
+        if drain(mut s, host, mut q) { dirty = true }
+    }
+    let now = std.sys.Clock.now()
+    if !q.busy() && q.next(s, now >= q.poll_at) is .Some(req) {
+        if req.op is .Poll { q.poll_at = now + 400000000 }
+        q.active = .Some(req.clone())
+        let _ = inbox.send(move req)
+    }
+    dirty
+}
+
+/// Attach before the first scan so changes during indexing are observable.
+/// A failed or partial watch falls back to periodic scans.
+priv fn serve(first: Request, inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Reply>) -> Option<Request> needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let w = watch.Watch.open(watch.Config { ignore: [".git", ".trash", "node_modules"], coalesce_ms: 100, gitignore: false })?
+    defer watch.Watch.close(move w)
+    let attached = w.attach(first.root).is_some()
+    let last = std.sys.Clock.now()
+    let req = first.clone()
+    loop {
+        let reply = if req.op is .Poll {
+            let events: Vec<watch.Event> = []
+            let over: Vec<watch.Overflow> = []
+            let n = w.next_batch(mut events, 0) catch { _ => { attached = false; 0 } }
+            let lost = w.take_overflow(mut over)
+            let now = std.sys.Clock.now()
+            let due = (!attached || w.count() == 0 || w.watch_errors() > 0) && now - last >= 15000000000
+            if due { last = now }
+            Reply.Events(n > 0 || lost > 0 || due)
+        } else { execute(req) }
+        if outbox.send(move reply) is .Err(_) { return .None }
+        req = inbox.recv() catch { _ => return .None }
+        if req.root != first.root { return .Some(move req) }
+    }
+}
+
+pub fn worker(inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Reply>) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let req = inbox.recv() catch { _ => return }
+    let retry = std.sys.Clock.now()
+    loop {
+        let next = serve(req, inbox, outbox) catch {
+            _ => {
+                let now = std.sys.Clock.now()
+                let due = now - retry >= 15000000000
+                if due { retry = now }
+                let reply = if req.op is .Poll { Reply.Events(due) } else { execute(req) }
+                if outbox.send(move reply) is .Err(_) { return }
+                .Some(inbox.recv() catch { _ => return })
+            }
+        }
+        if next is .Some(r) { req = r.clone() } else { return }
+    }
+}

@@ -26,15 +26,30 @@ priv fn shell(s: vault.app.State, mut sh: ui.app.Shell<Win, vault.app.Msg>) {
     sh.on_change { info => .Window { w: info.w, h: info.h } }
 }
 
-priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, vault.plugins.Js } {
+priv fn window(root: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js } {
+    let inbox = std.sync.Channel.new<vault.work.Request>(1)
+    let outbox = std.sync.Channel.new<vault.work.Reply>(1)
+    defer std.sync.Channel.release(move inbox)
+    defer std.sync.Channel.release(move outbox)
+    scope {
+        let task = fork { vault.work.worker(inbox, outbox) }
+        let code = window_loop(root, inbox, outbox)
+        inbox.close()
+        outbox.close()
+        std.tasks.Task.join_ok(move task)
+        code
+    }
+}
+
+priv fn window_loop(root: str, inbox: std.sync.Channel<vault.work.Request>, outbox: std.sync.Channel<vault.work.Reply>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js } {
+    let dispatch = vault.work.Queue {}
     let r = ui.app.Runner.open<Win, vault.app.Msg>()
-    r.font(vault.page.ITALIC, "SegoeUI-Italic")
-    r.font(vault.page.BOLD_ITALIC, "SegoeUI-BoldItalic")
-    // Wake now and then for the memory figure. A frame is drawn only when it changed.
-    r.set_idle_wait_ms(2000)
+    let mac = !std.os.windows() && !std.os.linux()
+    r.font(vault.page.ITALIC, if mac { "HelveticaNeue-Italic" } else { "SegoeUI-Italic" })
+    r.font(vault.page.BOLD_ITALIC, if mac { "HelveticaNeue-BoldItalic" } else { "SegoeUI-BoldItalic" })
     let s = vault.app.State.new()
     s.light = vault.work.light_kept()
-    s.mac = !std.os.windows() && !std.os.linux()
+    s.mac = mac
     if !root.is_empty() {
         s.loading = true
         s.jobs.push(.Load(root.clone()))
@@ -64,7 +79,7 @@ priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, 
                 if r.window(.Main) is .Some(info) && info.w > 0.0 { s.w = info.w; s.h = info.h }
                 dirty = true
             }
-            if vault.work.run(mut s, host) { dirty = true }
+            if vault.work.pump(mut s, host, mut dispatch, inbox, outbox) { dirty = true }
             if s.sync(mut fonts) { dirty = true }
         }
         // Text gets the I-beam and links the hand. A dialog or a list over them takes the arrow.
@@ -90,8 +105,8 @@ priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, 
         if grab { grab = false; let _ = r.send(mut s, .Main, .Grab, vault.app.update) }
         if s.grab { s.grab = false; grab = true; dirty = true }
         if dirty { r.invalidate_all(); r.wake_now() }
-        // Look more often while there is text to write.
-        r.set_idle_wait_ms(if s.unsaved_mark() != 0 { 200 } else { 2000 })
+        // Check promptly for worker replies, less often for file events and memory changes.
+        r.set_idle_wait_ms(if dispatch.busy() { 32 } else if s.unsaved_mark() != 0 { 200 } else if !s.root.is_empty() { 400 } else { 2000 })
         if s.done { r.request_quit() }
     }
     r.close()
@@ -152,7 +167,7 @@ pub fn main() -> u8 {
                 let root = if folder.is_empty() { vault.work.last_vault() } else {
                     vault.work.tidy(std.sys.Fs.resolve(folder) catch { std.sys.IoError { .. } => folder.clone() })
                 }
-                provide { ui.WindowHost, ui.desktop.Host.Live, vault.plugins.Js } { window(root) }
+                provide { std.os.Libc, ui.WindowHost, ui.desktop.Host.Live, vault.plugins.Js } { window(root) }
             }
         }
     }
