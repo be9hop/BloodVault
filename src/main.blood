@@ -1,8 +1,8 @@
 /// BloodVault: `bloodvault [FOLDER]` opens a window, `bloodvault --bench FOLDER` measures without one.
 namespace vault
 
-priv const VERSION: str = "0.15.0"
-priv const USAGE: str = "usage: bloodvault [FOLDER]\n       bloodvault --bench FOLDER [QUERY ...]\n       bloodvault --mcp FOLDER\n       bloodvault --mcp-propose FOLDER\n       bloodvault --mcp-agent FOLDER\n       bloodvault --maintain FOLDER PROJECT [--apply]\n       bloodvault --session-hook FOLDER PROJECT WORKSPACE\n       bloodvault --version\n"
+priv const VERSION: str = "0.16.0"
+priv const USAGE: str = "usage: bloodvault [FOLDER]\n       bloodvault --bench FOLDER [QUERY ...]\n       bloodvault --mcp FOLDER\n       bloodvault --mcp-propose FOLDER\n       bloodvault --mcp-agent FOLDER\n       bloodvault --backup-info FOLDER\n       bloodvault --maintain FOLDER PROJECT [--apply]\n       bloodvault --session-hook FOLDER PROJECT WORKSPACE\n       bloodvault --version\n"
 
 @derive(Copy, Eq, Show)
 priv enum Win { Main }
@@ -154,6 +154,7 @@ pub enum Command {
     Serve { folder: str }
     Proposals { folder: str }
     Agent { folder: str }
+    BackupInfo { folder: str }
     Maintain { folder: str, project: str, apply: bool }
     Hook { folder: str, project: str, workspace: str }
     Version
@@ -166,6 +167,10 @@ pub fn parse(args: Vec<str>) -> Command {
     let first = args[0].clone()
     if first == "--version" { return .Version }
     if first == "--help" || first == "-h" { return .Help }
+    if first == "--backup-info" {
+        if args.len() != 2 || args[1].trim().is_empty() { return .Wrong { why: "--backup-info needs one vault folder" } }
+        return .BackupInfo { folder: args[1].clone() }
+    }
     if first == "--maintain" {
         if (args.len() != 3 && args.len() != 4) || args[1].trim().is_empty() || args[2].trim().is_empty() || (args.len() == 4 && args[3] != "--apply") {
             return .Wrong { why: "--maintain needs a vault, project and optional --apply" }
@@ -208,6 +213,7 @@ pub fn main() -> u8 {
             .Help => { say(USAGE); 0 }
             .Wrong { why } => { complain("bloodvault: $why\n$USAGE"); 2 }
             .Serve(folder) => vault.agent.serve(folder, VERSION, "")
+            .BackupInfo(folder) => vault.agent.backup_info(folder, vault.history.home())
             .Maintain { folder, project, apply } => vault.agent.run_maintenance(folder, project, apply, vault.history.home())
             .Hook { folder, project, workspace } => vault.agent.hook(folder, project, workspace, vault.history.home())
             .Agent(folder) => {

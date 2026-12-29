@@ -1,0 +1,61 @@
+/// Only the local backup helper needs filesystem locations. Recompute them
+/// on the destination so a cloned folder alone never grants write authority.
+namespace vault.agent
+
+@derive(std.Json)
+priv struct BackupInfo { root: str, receipts: str, history: str, verified: Vec<str>, skipped: u64 }
+
+pub fn backup_info(folder: str, history: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let root = vault.work.tidy(std.sys.Fs.resolve(folder)?)
+        let dir = vault.approvals.location(history, root)?
+        let versions = std.path.parent(vault.history.folder(history, root, "")) ?? return 1
+        let rows: Vec<Entry> = []
+        let skipped = collect(root, dir, ContextQuery { include_done: true }, mut rows)?
+        let _ = collect(root, dir, ContextQuery { archived_only: true }, mut rows)?
+        let ids: Vec<str> = []
+        for e in rows { ids.push(e.revision.clone()) }
+        ids.sort_by { a,b => a.cmp(b) }
+        let info = BackupInfo { root, receipts: dir, history: versions, verified: move ids, skipped }
+        std.sys.Stdio.write_out(std.json.encode(info))?
+        0u8
+    } catch { _ => 1u8 }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Health {
+    state: str = "unconfigured"
+    verified_at: u64 = 0
+    pushed_at: u64 = 0
+    files: u64 = 0
+    skipped: u64 = 0
+    requested: bool = false
+}
+
+priv fn backup_status(history: str, root: str) -> mcp.Tool.Result needs { std.sys.Fs } {
+    try {
+        let dir = vault.approvals.location(history, root)?
+        let health = Health {}
+        if std.sys.Fs.exists("$dir/backup-status.json")? {
+            let bytes = std.sys.Fs.read_regular_bounded("$dir/backup-status.json", 1024)?
+            health = std.json.decode(std.text.from_utf8_lossy(bytes.view_of())) catch { _ => return .error("Invalid backup status") }
+            match health.state {
+                "local_only" | "pushed" | "pending" | "blocked" | "failed" | "restored" => ()
+                _ => return .error("Invalid backup status")
+            }
+            health.requested = std.sys.Fs.exists("$dir/backup.request")?
+        }
+        mcp.Tool.Result.text(std.json.encode(health))
+    } catch { _ => .error("Backup status unavailable") }
+}
+
+/// Coalesce requests without running a process or waiting for the network.
+priv fn request_backup(history: str, root: str) needs { std.sys.Fs } {
+    try {
+        let dir = vault.approvals.location(history, root)?
+        if std.sys.Fs.exists("$dir/backup-status.json")? && !std.sys.Fs.exists("$dir/backup.request")? {
+            vault.disk.publish_new(dir, "$dir/backup.request", "session\n")?
+        }
+    } catch { _ => () }
+}

@@ -190,6 +190,12 @@ If another process edits your unsaved note, automatic saving pauses. Press `Cmd+
 
 History keeps up to 20 unencrypted snapshots per vault and note path. On macOS the default location is `~/.local/state/BloodVault/history` (or under `XDG_STATE_HOME` if set). BloodVault saves the version it replaces and the previous text of an open, unedited note when it reloads an external change. It cannot record every write by another program. History stays at the original path key after a rename or delete. Keep a separate backup.
 
+## Encrypted backup and recovery on Mac
+
+Before connecting agents, [set up and test a backup](docs/backup.md). The Mac helper saves encrypted Git snapshots of notes, supported attachments, local history and activity receipts. Restore checks that a new vault recognizes the same managed memories. A separate private GitHub destination and a local 15-minute schedule are optional.
+
+In agent mode, call `backup_status` with `{}` to check the latest verification and push times. Session completion can signal the local backup job. Restoring data and configuring remote access stay outside MCP.
+
 ## Local memory search
 
 Press `Cmd+Shift+M` on Mac or choose **Search memories by meaning** from the command palette. Type a question, optionally including a tag such as `#work`, and press Enter. Use the arrow keys and Enter to open a source at the cited line. `Cmd+Enter` opens it in a new tab. A search with no matches never creates a note. Normal `Cmd+O` search is unchanged.
@@ -452,11 +458,11 @@ What the numbers mean:
 
 Every path goes through one function that refuses `..`, absolute paths, drive letters, alternate streams and device names. A `[[../../secret]]` link does nothing. Junctions and symbolic links are not followed. `node_modules` and every folder whose name starts with a dot, such as `.git` and `.obsidian`, are skipped.
 
-Only `http` and `https` links open, in your browser. `javascript:`, `file:` and program paths are refused. BloodVault makes no network requests of its own. BloodVault stores session and theme settings in the user configuration folder and version snapshots in the user state folder. The settings in `.obsidian` are read and never written, and which plugins you turned on is kept in `%APPDATA%\BloodVault` too.
+Only `http` and `https` links open, in your browser. `javascript:`, `file:` and program paths are refused. The editor and MCP server operate locally. The optional backup helper uses Git and the GitHub CLI when configured for a GitHub destination. BloodVault stores session and theme settings in the user configuration folder and version snapshots in the user state folder. The settings in `.obsidian` are read and never written, and which plugins you turned on is kept in `%APPDATA%\BloodVault` too.
 
 ## Limits
 
-- Sync and canvas files are still missing. Mermaid support covers flowcharts, simple sequences, pies and `xychart-beta`.
+- Two-way sync and canvas files are still missing. Mermaid support covers flowcharts, simple sequences, pies and `xychart-beta`.
 - Most Obsidian plugins do not run. Only commands that edit the open note do, and there is no browser inside.
 - Formulas cover the everyday part of TeX, not all of it.
 - If the operating system cannot watch every directory, BloodVault checks for changes about every 15 seconds. Returning to the window also triggers a refresh.

@@ -61,6 +61,8 @@ priv fn catalog(proposals: bool, automatic: bool) -> mcp.Catalog fails { mcp.Err
             r#"{"type":"object","properties":{},"additionalProperties":false}"#)?
     ]
     if automatic {
+        tools.push(tool("backup_status", "Read local backup health for this vault. Check verified_at and pushed_at in Unix seconds. A request is only a queued signal. No restore or credentials are exposed.",
+            r#"{"type":"object","properties":{},"additionalProperties":false}"#)?)
         tools.push(tool("maintain_memories", "Preview project cleanup. Set apply=true to merge exact durable duplicates and archive completed tasks after 30 days or older handoffs after 90 days. Protects high importance from archival, latest and auto-checkpoint. At most ten changes per pass. Review conflicts with consolidate_memories.",
             r#"{"type":"object","properties":{"project":{"type":"string","minLength":1,"maxLength":64},"apply":{"type":"boolean"}},"required":["project"],"additionalProperties":false}"#, false)?)
         tools.push(tool("restore_memory", "Reactivate an archived task or handoff with its current revision from project_context archived_only=true. Completed tasks stay completed.",
@@ -170,6 +172,10 @@ priv fn lookup(ix: vault.index.Index, call: mcp.Tool.Call) -> mcp.Tool.Result {
 priv fn handle(root: str, identity: std.sys.FileId, history: str, client: str, automatic: bool, worker: str, mut ix: vault.index.Index, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, vault.memory.Model } {
     let info = std.sys.Fs.stat(root) catch { _ => return .error("Vault unavailable") }
     if info.kind != .Dir || info.file_id() != .Some(identity) { return .error("Vault folder changed. Restart the server") }
+    if automatic && call.name == "backup_status" {
+        if call.arguments_raw != "{}" { return .error("This tool takes no arguments") }
+        return backup_status(history, root)
+    }
     if automatic && call.name == "maintain_memories" {
         let args = call.decode<MaintenanceQuery>() catch { _ => return .error("Expected project and optional apply") }
         let report = maintain(history, root, client, args) catch { _ => return .error("Check project, vault and state storage") }

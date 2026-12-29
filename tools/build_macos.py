@@ -29,6 +29,9 @@ def main():
         binary.parent.mkdir(parents=True)
         resources.mkdir()
         run("blood", "build", "-o", binary)
+        helper = binary.with_name("BloodVaultBackup")
+        run("xcrun", "swiftc", "-O", "tools/backup.swift", "-o", helper)
+        run("codesign", "--force", "--sign", "-", "--timestamp=none", helper)
         version = subprocess.check_output([binary, "--version"], text=True).strip().split()[-1]
         iconset = Path(temp) / "BloodVault.iconset"
         iconset.mkdir()

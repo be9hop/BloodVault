@@ -102,6 +102,7 @@ priv fn finish(history: str, root: str, client: str, a: Finish) -> mcp.Tool.Resu
     if !result.is_error() && result.content[0] is .Text(raw) {
         let saved: Written = std.json.decode(raw) catch { _ => return result }
         let report = (try { maintain(history, root, client, MaintenanceQuery { project: a.project.clone(), apply: true })? }).ok()
+        request_backup(history, root)
         return mcp.Tool.Result.text(std.json.encode(Finished {
             status: saved.status.clone(), path: saved.path.clone(), revision: saved.revision.clone(), maintenance: move report }))
     }
@@ -202,7 +203,9 @@ priv fn run_hook(folder: str, project: str, workspace: str, history: str) -> boo
         "Stop" => checkpoint(history, root, project)?
         "SessionEnd" => {
             let report = maintain(history, root, "session-hook", MaintenanceQuery { project: project.clone(), apply: true })?
-            checkpoint(history, root, project)? && report.failed == 0
+            let saved = checkpoint(history, root, project)?
+            request_backup(history, root)
+            saved && report.failed == 0
         }
         _ => false
     }

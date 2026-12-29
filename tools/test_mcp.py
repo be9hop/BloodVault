@@ -564,7 +564,7 @@ def verify(binary, base, mode):
         if automatic:
             assert "project_context" in init["instructions"] and "remember" in init["instructions"]
             names |= {"project_context", "remember", "start_session", "end_session",
-                      "maintain_memories", "restore_memory", "task_board", "claim_task", "update_task",
+                      "backup_status", "maintain_memories", "restore_memory", "task_board", "claim_task", "update_task",
                       "consolidate_memories", "supersede_memory"}
         if proposals:
             names |= {"propose_change", "proposal_status"}
@@ -576,12 +576,13 @@ def verify(binary, base, mode):
         for forbidden in ["approve_change", "write_note", "reject_change"]:
             request("tools/call", {"name": forbidden, "arguments": {}}, refused=True)
         if automatic:
+            assert json.loads(call("backup_status"))["state"] == "unconfigured"
             agent_checks(call, vault, state, base, binary, env)
             session_checks(call, binary, vault, env, base, state)
             ranking_checks(call, binary, vault, base, env, state)
             maintenance_checks(call, binary, vault, base, env)
         else:
-            for name in ["maintain_memories", "restore_memory", "task_board", "claim_task", "update_task", "start_session", "end_session", "consolidate_memories", "supersede_memory"]:
+            for name in ["backup_status", "maintain_memories", "restore_memory", "task_board", "claim_task", "update_task", "start_session", "end_session", "consolidate_memories", "supersede_memory"]:
                 request("tools/call", {"name": name, "arguments": {"project": "shop"}}, refused=True)
             request("tools/call", {"name":"remember", "arguments":{
                 "project":"demo", "key":"test", "kind":"fact", "text":"Denied"}}, refused=True)
@@ -658,7 +659,7 @@ def verify(binary, base, mode):
         vault.mkdir()
         (vault / "Home.md").write_text("different vault")
         if automatic:
-            for name in ["maintain_memories", "restore_memory", "task_board", "claim_task", "update_task", "start_session", "end_session", "consolidate_memories"]:
+            for name in ["backup_status", "maintain_memories", "restore_memory", "task_board", "claim_task", "update_task", "start_session", "end_session", "consolidate_memories"]:
                 call(name, project="shop", error=True)
         call("read_note", error=True, path="Home.md")
         call("recall_memories", query="Home", error=True)

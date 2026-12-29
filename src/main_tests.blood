@@ -40,3 +40,10 @@ test "maintenance needs a vault and project and defaults to preview" {
     assert parse(["--maintain", "/notes", ""]) is .Wrong { .. }
     assert parse(["--maintain", "/notes", "app", "--yes"]) is .Wrong { .. }
 }
+
+test "backup location inspection always needs an explicit vault" {
+    assert parse(["--backup-info", "/notes"]) == .BackupInfo { folder: "/notes" }
+    assert parse(["--backup-info"]) is .Wrong { .. }
+    assert parse(["--backup-info", " "]) is .Wrong { .. }
+    assert parse(["--backup-info", "a", "b"]) is .Wrong { .. }
+}
