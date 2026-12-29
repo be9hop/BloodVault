@@ -14,6 +14,19 @@ pub fn folder(base: str, root: str, path: str) -> str {
     "$base/${std.hash.xxh64(root, 0)}/${std.hash.xxh64(path, 0)}"
 }
 
+/// Automated edits require snapshot directories outside the vault.
+pub fn allowed(base: str, root: str, path: str) -> bool needs { std.sys.Fs } {
+    if base.is_empty() || root.is_empty() { return false }
+    let dir = folder(base, root, path)
+    try {
+        let real = std.sys.Fs.resolve(root)?
+        for probe in [base.clone(), std.path.parent(dir) ?? "", dir.clone()] {
+            if std.sys.Fs.exists(probe)? && (std.sys.Fs.stat(probe)?.kind != .Dir || vault.path.contains(real, std.sys.Fs.resolve(probe)?)) { return false }
+        }
+        true
+    } catch { _ => false }
+}
+
 /// Newest first. Only numbered snapshots are managed by the retention policy.
 pub fn versions(dir: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
     let ids: Vec<u64> = []

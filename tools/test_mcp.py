@@ -1,4 +1,5 @@
 """Exercise the bundled stdio server using a disposable Markdown vault."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,122 @@ import tempfile
 import threading
 
 
-def verify(binary, base, proposals):
+def concurrent_update(binary, vault, env, revision):
+    ready = threading.Barrier(2, timeout=10)
+
+    def writer(client):
+        args = dict(project="race", key="shared", kind="fact", revision=revision, text=client)
+        messages = [
+            dict(id=1, method="initialize", params={"protocolVersion": "2025-11-25", "capabilities": {},
+                                                  "clientInfo": {"name": client, "version": "1"}}),
+            dict(method="notifications/initialized", params={}),
+            dict(id=2, method="tools/call", params={"name": "remember", "arguments": args}),
+        ]
+        packet = "".join(json.dumps(dict(jsonrpc="2.0", **m)) + "\n" for m in messages)
+        ready.wait()
+        result = subprocess.run([binary, "--mcp-agent", vault], env=env, input=packet, text=True,
+                                capture_output=True, timeout=10, check=True)
+        reply = json.loads(result.stdout.splitlines()[-1])["result"]
+        text = reply["content"][0]["text"]
+        if reply.get("isError"):
+            assert "Revision conflict" in text, text
+            return None
+        assert json.loads(text)["status"] == "updated"
+        return client
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(writer, ["writer-a", "writer-b"]))
+    assert results.count(None) == 1, results
+    return next(name for name in results if name)
+
+
+def agent_checks(call, vault, state, base, binary, env):
+    def remember(key, text, kind="fact", project="demo", **options):
+        msg = call("remember", key=key, project=project, kind=kind, text=text, **options)
+        if not options.get("error"):
+            return json.loads(msg)
+
+    def context(**options):
+        return json.loads(call("project_context", **options))
+
+    assert not context()["items"]
+    original = (vault / "Home.md").read_bytes()
+    for key in ["../Home", "Bad", "a/b", ".hidden", "a.md", "", "a" * 65, "nul", "a\\b"]:
+        remember(key, "test", error=True)
+    remember("test", "test", project="../outside", error=True)
+    remember("test", "test", kind="unknown", error=True)
+    remember("test", "x" * 4097, error=True)
+    remember("test", " \n", error=True)
+    remember("test", "two\nlines", kind="task", error=True)
+    remember("test", "test", done=True, error=True)
+    call("project_context", limit=0, error=True)
+    assert not (vault / "Agent Memory").exists()
+    assert not state.exists()
+    first = remember("database", "Store customer records in PostgreSQL.", kind="decision")
+    assert first["status"] == "created"
+    path = vault / first["path"]
+    assert first["path"] == "Agent Memory/demo/decision/database.md"
+    assert "PostgreSQL" in path.read_text()
+    assert remember("database", "Store customer records in PostgreSQL.", kind="decision")["status"] == "unchanged"
+    item = context(project="demo", kind="decision")["items"][0]
+    assert item["revision"] == first["revision"] and item["client"] == "local-test"
+    assert item["text"] == "Store customer records in PostgreSQL."
+    assert json.loads(call("recall_memories", query="PostgreSQL #project/demo"))["items"][0]["path"] == first["path"]
+    remember("database", "Use SQLite.", kind="decision", error=True)
+    update = remember("database", "Use SQLite.", kind="decision", revision=first["revision"])
+    assert update["status"] == "updated" and first["revision"] != update["revision"]
+    remember("database", "Stale edit", kind="decision", revision=first["revision"], error=True)
+    assert "SQLite" in path.read_text() and "Stale" not in path.read_text()
+    assert any("PostgreSQL" in p.read_text() for p in state.rglob("*.snap"))
+    task = remember("ship", "Publish the release", kind="task")
+    assert any(i["path"] == task["path"] for i in json.loads(call("get_tasks"))["items"])
+    remember("ship", "Publish the release", kind="task", done=True, revision=task["revision"])
+    assert not context(kind="task")["items"] and context(kind="task", include_done=True)["items"][0]["done"]
+    assert not any(i["path"] == task["path"] for i in json.loads(call("get_tasks"))["items"])
+    remember("latest", "Next step\nRun regression tests.", kind="handoff")
+    remember("editor", "Prefer short answers.", kind="preference", project="other")
+    page = context(project="demo", limit=1)
+    assert page["total"] == 2 and page["next_offset"] == 1
+    assert page["items"][0]["kind"] == "handoff" and page["items"][0]["text"].endswith("tests.")
+    assert context(project="demo", offset=1)["items"][0]["key"] == "database"
+    assert context(project="other")["total"] == 1 and context()["total"] == 3
+    records = [json.loads(f.read_text()) for f in state.glob("BloodVault/approvals/*/*.json")]
+    assert len(records) == 6 and all(r["action"] == "remember" and r["status"] == "applied" for r in records)
+    assert all(not r["text"] and not r["before"] for r in records)
+    path.write_text(path.read_text() + "Manual edits\n")
+    remember("database", "Cannot overwrite", kind="decision", revision=update["revision"], error=True)
+    assert path.read_text().endswith("Manual edits\n")
+    assert context(project="demo")["skipped"] == 1
+    ordinary = path.parent / "ordinary.md"
+    ordinary.write_text("Hands off")
+    remember("ordinary", "Attempt", kind="decision", error=True)
+    assert ordinary.read_text() == "Hands off"
+    outside = base / "outside"
+    outside.mkdir()
+    (vault / "Agent Memory" / "linked").symlink_to(outside, target_is_directory=True)
+    remember("test", "No", project="linked", error=True)
+    assert not list(outside.iterdir())
+    shared = remember("shared", "Original", project="race")
+    winner = concurrent_update(binary, vault, env, shared["revision"])
+    item, = context(project="race", key="shared")["items"]
+    assert item["client"] == item["text"] == winner
+    assert (vault / "Home.md").read_bytes() == original
+
+    history = state / "BloodVault/history"
+    history.rename(base / "saved-history")
+    history.symlink_to(vault, target_is_directory=True)
+    try:
+        remember("shared", "Unrecoverable", project="race", revision=item["revision"], error=True)
+        assert context(project="race")["items"] == [item]
+        assert not list(vault.rglob("*.snap"))
+    finally:
+        history.unlink()
+        (base / "saved-history").rename(history)
+
+
+def verify(binary, base, mode):
+    proposals = mode != "--mcp"
+    automatic = mode == "--mcp-agent"
     vault = base / "Notes With Spaces"
     vault.mkdir()
     note = vault / "Home.md"
@@ -19,10 +135,9 @@ def verify(binary, base, proposals):
     (base / "outside.md").write_text("private")
     (vault / "alias.md").symlink_to(base / "outside.md")
     (vault / "large.md").write_text("x" * 70000)
-    mode = "--mcp-propose" if proposals else "--mcp"
     state = base / "local-state"
-    proc = subprocess.Popen([binary, mode, vault], env=dict(os.environ, HOME=str(base),
-                            XDG_STATE_HOME=str(state), LOCALAPPDATA=str(state)), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    env = dict(os.environ, HOME=str(base), XDG_STATE_HOME=str(state), LOCALAPPDATA=str(state))
+    proc = subprocess.Popen([binary, mode, vault], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             text=True, encoding="utf8")
     timeout = threading.Timer(30, proc.kill)
     timeout.start()
@@ -51,19 +166,28 @@ def verify(binary, base, proposals):
         return result["content"][0]["text"]
 
     try:
-        request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+        init = request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                                "clientInfo": {"name": "local-test", "version": "1"}})
         request("notifications/initialized", {}, notify=True)
         tools = request("tools/list", {})["tools"]
         names = {"read_note", "search_notes", "get_tasks", "get_backlinks", "recall_memories"}
+        if automatic:
+            assert "project_context" in init["instructions"] and "remember" in init["instructions"]
+            names |= {"project_context", "remember"}
         if proposals:
             names |= {"propose_change", "proposal_status"}
         assert {t["name"] for t in tools} == names
         for t in tools:
-            assert t["annotations"]["readOnlyHint"] == (t["name"] != "propose_change")
+            assert t["annotations"]["readOnlyHint"] == (t["name"] not in ("propose_change", "remember"))
         # A client can try to call an unadvertised tool directly.
         for forbidden in ["approve_change", "write_note", "reject_change"]:
             request("tools/call", {"name": forbidden, "arguments": {}}, refused=True)
+        if automatic:
+            agent_checks(call, vault, state, base, binary, env)
+        else:
+            request("tools/call", {"name":"remember", "arguments":{
+                "project":"demo", "key":"test", "kind":"fact", "text":"Denied"}}, refused=True)
+            assert not (vault / "Agent Memory").exists()
         if proposals:
             def submit(action="append", path="Home.md", text="proposed", **kwargs):
                 return call("propose_change", action=action, path=path, text=text, **kwargs)
@@ -79,7 +203,7 @@ def verify(binary, base, proposals):
             submit(text=" \n", error=True)
             submit(text="\u202efake", error=True)
             submit(action="append", before="unused", error=True)
-            assert not state.exists()
+            assert not list(state.glob("BloodVault/approvals/*/pending/*.json"))
             for args in [{}, {"action":"replace","before":"apricots","text":"cherries"},
                          {"action":"create","path":"Inbox/New.md","text":"# New\nこんにちは"}]:
                 pending = json.loads(submit(**args))
@@ -137,6 +261,9 @@ def verify(binary, base, proposals):
         (vault / "Home.md").write_text("different vault")
         call("read_note", error=True, path="Home.md")
         call("recall_memories", query="Home", error=True)
+        if automatic:
+            call("remember", error=True, project="demo", key="test", kind="fact", text="Wrong vault")
+            assert not (vault / "Agent Memory").exists()
         proc.stdin.close()
         assert proc.wait(timeout=5) == 0
     finally:
@@ -147,7 +274,7 @@ def verify(binary, base, proposals):
 
 
 if __name__ == "__main__":
-    for proposals in [False, True]:
+    for mode in ["--mcp", "--mcp-propose", "--mcp-agent"]:
         with tempfile.TemporaryDirectory() as tmp:
-            verify(Path(sys.argv[1]).resolve(), Path(tmp), proposals)
+            verify(Path(sys.argv[1]).resolve(), Path(tmp), mode)
     print("MCP checks passed")

@@ -378,3 +378,23 @@ pub fn create_inbox(root: str, rel: str, text: str, staging: str) -> Saved needs
         .Done(std.hash.xxh64(text, 0))
     } catch { e => .Failed(why(e)) }
 }
+
+/// Agent memory is routed by the server. Check every directory before
+/// publishing a new note or replacing an already verified managed version.
+pub fn store_memory(root: str, rel: str, text: str, expected: Option<u64>, history: str, staging: str) -> Saved needs { std.sys.Fs } {
+    if !rel.starts_with("Agent Memory/") || vault.path.clean(rel) != .Some(rel.clone()) || !vault.path.is_markdown(rel) {
+        return .Failed("Invalid memory path")
+    }
+    try {
+        let _ = directory(root, vault.path.folder(rel), expected.is_none())?
+        if expected is .Some(stamp) {
+            if !vault.history.allowed(history, root, rel) { return .Failed("Unsafe history location") }
+            let d = watched(root, rel) ?? return .Conflict
+            if d.stamp != stamp || d.read_only { return .Conflict }
+            d.text = text.clone()
+            return save(root, rel, d, false, true, history)
+        }
+        publish_new(staging, locate(root, rel)?, text)?
+        .Done(std.hash.xxh64(text, 0))
+    } catch { e => .Failed(why(e)) }
+}

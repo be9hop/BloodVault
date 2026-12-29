@@ -1,5 +1,5 @@
-/// MCP reads one explicit vault. Proposal mode can queue work for the
-/// local user, but the server has no approve, reject or apply operation.
+/// MCP reads one explicit vault. Only agent mode can maintain managed
+/// memories. No mode can approve proposals for ordinary notes.
 namespace vault.agent
 
 @derive(std.Json)
@@ -40,7 +40,7 @@ priv fn tool(name: str, description: str, schema: str, readonly: bool = true) ->
     mcp.Tool.new(name.clone(), description.clone(), mcp.Schema.parse(schema)?).with_annotations(hints)
 }
 
-priv fn catalog(proposals: bool) -> mcp.Catalog fails { mcp.Error } {
+priv fn catalog(proposals: bool, automatic: bool) -> mcp.Catalog fails { mcp.Error } {
     let tools: Vec<mcp.Tool> = [
         tool("recall_memories", "Retrieve saved passages by meaning and keywords, with one-based lines and source paths. Optional #tags filter notes. An exact context_path boosts linked notes and excludes itself. Scores are relative, not probabilities.",
             r#"{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":512},"context_path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":12}},"required":["query"],"additionalProperties":false}"#)?,
@@ -53,6 +53,12 @@ priv fn catalog(proposals: bool) -> mcp.Catalog fails { mcp.Error } {
         tool("get_tasks", "List open Markdown tasks with paths and line numbers.",
             r#"{"type":"object","properties":{},"additionalProperties":false}"#)?
     ]
+    if automatic {
+        tools.push(tool("project_context", "Start each task here. List active agent memories, handoffs and open tasks, newest first. Filter by project, kind or key. Omit project to discover recent work. Page with offset and limit (1–20).",
+            r#"{"type":"object","properties":{"project":{"type":"string"},"kind":{"type":"string"},"key":{"type":"string"},"include_done":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":20}},"additionalProperties":false}"#)?)
+        tools.push(tool("remember", "Save a fact, preference, decision, task or handoff immediately. Use stable lowercase project and key slugs. To revise, supply the current revision from project_context. For tasks use one line and done=true when finished. Identical retries are safe.",
+            r#"{"type":"object","properties":{"project":{"type":"string"},"kind":{"type":"string","enum":["decision","preference","fact","task","handoff"]},"key":{"type":"string"},"text":{"type":"string","maxLength":4096},"revision":{"type":"string"},"done":{"type":"boolean"}},"required":["project","kind","key","text"],"additionalProperties":false}"#, false)?)
+    }
     if proposals {
         tools.push(tool("propose_change", "Queue one change for human review in BloodVault. Never applies it. Create in Inbox, append verbatim, or replace one exact unique before passage. Use LF, up to 4096 UTF-8 bytes per text field.",
             r#"{"type":"object","properties":{"action":{"type":"string","enum":["create","append","replace"]},"path":{"type":"string"},"before":{"type":"string"},"text":{"type":"string"}},"required":["action","path","text"],"additionalProperties":false}"#, false)?)
@@ -126,14 +132,22 @@ priv fn lookup(ix: vault.index.Index, call: mcp.Tool.Call) -> mcp.Tool.Result {
 
 /// Re-read between requests so external edits are visible even without a GUI.
 /// Stop serving a path if the original directory has been replaced.
-priv fn handle(root: str, identity: std.sys.FileId, history: str, client: str, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, vault.memory.Model } {
+priv fn handle(root: str, identity: std.sys.FileId, history: str, client: str, automatic: bool, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, vault.memory.Model } {
     let info = std.sys.Fs.stat(root) catch { _ => return .error("Vault unavailable") }
     if info.kind != .Dir || info.file_id() != .Some(identity) { return .error("Vault folder changed. Restart the server") }
+    if automatic && call.name == "remember" {
+        let args = call.decode<MemoryWrite>() catch { _ => return .error("Expected project, kind, key and text, with optional revision and done") }
+        return remember(history, root, client, args)
+    }
     if !history.is_empty() && call.name == "proposal_status" {
         let args = call.decode<Ticket>() catch { _ => return .error("Expected a proposal ID") }
         let dir = vault.approvals.location(history, root) catch { _ => return .error("Activity unavailable") }
         let r = vault.approvals.read(dir, args.id) catch { _ => return .error("Proposal not found") }
         return mcp.Tool.Result.text(std.json.encode(Status { id: args.id.clone(), status: r.status.clone() }))
+    }
+    if automatic && call.name == "project_context" {
+        let args = call.decode<ContextQuery>() catch { _ => return .error("Invalid context filters") }
+        return context(history, root, args)
     }
     let got = vault.disk.load(root) catch { _ => return .error("Could not read this vault") }
     if call.name == "recall_memories" {
@@ -154,7 +168,7 @@ priv fn handle(root: str, identity: std.sys.FileId, history: str, client: str, c
     lookup(got.index, call)
 }
 
-pub fn serve(folder: str, version: str, history: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, vault.memory.Model } {
+pub fn serve(folder: str, version: str, history: str, automatic: bool = false) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, vault.memory.Model } {
     try {
         let root = vault.work.tidy(std.sys.Fs.resolve(folder)?)
         let info = std.sys.Fs.stat(root)?
@@ -162,13 +176,18 @@ pub fn serve(folder: str, version: str, history: str) -> u8 needs { std.sys.Fs, 
         let identity = info.file_id() ?? return 1
         if !history.is_empty() { let _ = vault.approvals.location(history, root)? }
         let source = "MCP"
-        let session = mcp.Session.new(mcp.Session.Config.new("bloodvault", version.clone()), catalog(!history.is_empty())?)?
+        let config = mcp.Session.Config.new("bloodvault", version.clone())
+        if automatic {
+            if history.is_empty() { return 1 }
+            config.instructions = .Some(GUIDANCE)
+        }
+        let session = mcp.Session.new(move config, catalog(!history.is_empty(), automatic)?)?
         let runner = mcp.stdio.Runner.new()
         while runner.next(mut session)? is .Some(event) {
             match move event {
                 .Initialized { version: _, client } => source = client.name.clone()
                 .CallTool(call) => {
-                    let out = handle(root, identity, history, source, call)
+                    let out = handle(root, identity, history, source, automatic, call)
                     let _ = session.reply_tool(call.id, move out)
                 }
                 _ => ()

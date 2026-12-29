@@ -18,7 +18,7 @@ pub struct Request {
     pub status: str = "pending"
 }
 
-priv fn time() -> str needs { std.sys.Clock } {
+pub fn time() -> str needs { std.sys.Clock } {
     let now = std.time.utc(std.sys.Clock.wall())
     vault.daily.stamp("YYYY-MM-DD HH:mm:ss [UTC]", now) ?? ""
 }
@@ -42,6 +42,17 @@ pub fn location(history: str, root: str) -> str needs { std.sys.Fs } fails { std
         fail std.sys.io(.Denied, dir)
     }
     dir
+}
+
+pub fn prepare(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "")?
+    if !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.create_dir_mode(dir, 0o700) catch {
+            std.sys.IoError { kind: .Exists, .. } => {}
+            e => fail e
+        }
+    }
+    if std.sys.Fs.stat(dir)?.kind != .Dir { fail std.sys.io(.Invalid, dir) }
 }
 
 priv fn valid_id(id: str) -> bool {
@@ -83,12 +94,12 @@ pub fn read(dir: str, id: str) -> Request needs { std.sys.Fs } fails { std.sys.I
     r
 }
 
-priv fn exclusive(file: str, r: Request) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn exclusive(file: str, r: Request) needs { std.sys.Fs } fails { std.sys.IoError } {
     let parent = std.path.parent(file) ?? fail std.sys.io(.Invalid, file)
     vault.disk.publish_new(parent, file, std.json.encode(r))?
 }
 
-priv fn safe(text: str) -> bool {
+pub fn safe(text: str) -> bool {
     for i in 0..text.len() {
         let b = text.byte(i)
         if (b < 32 && b != '\n' && b != '\t') || b == 127 { return false }
@@ -98,6 +109,10 @@ priv fn safe(text: str) -> bool {
         if text.contains(mark) { return false }
     }
     true
+}
+
+pub fn client_name(client: str) -> str {
+    if safe(client) && client.len() <= 64 && !client.contains("\n") && !client.contains("\t") { client.clone() } else { "MCP" }
 }
 
 priv fn valid(action: str, path: str, before: str, text: str) -> bool {
@@ -135,12 +150,11 @@ pub fn submit(history: str, root: str, ix: vault.index.Index, client: str, actio
         line += std.bytes.count_byte(d.text[0..at], '\n')
         stamp = d.stamp
     }
-    let name = if safe(client) && client.len() <= 64 && !client.contains("\n") && !client.contains("\t") { client.clone() } else { "MCP" }
+    let name = client_name(client)
     try {
         let dir = location(history, root)?
         if ids(dir, false)?.len() >= 50 { return .Err("Review pending proposals first") }
-        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "")?
-        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+        prepare(dir)?
         if !std.sys.Fs.exists("$dir/pending")? { std.sys.Fs.create_dir_mode("$dir/pending", 0o700)? }
         let id = "${std.sys.Clock.wall().ns}"
         if !valid_id(id) || std.sys.Fs.exists("$dir/$id.json")? { return .Err("Retry this request") }
@@ -157,11 +171,7 @@ priv fn apply(history: str, root: str, dir: str, r: Request) -> str needs { std.
         if vault.disk.create_inbox(root, r.path, r.text, dir) is .Done(_) { return "applied" }
         return "failed"
     }
-    if std.sys.Fs.exists(history) catch { _ => return "failed" } {
-        let real = std.sys.Fs.resolve(history) catch { _ => return "failed" }
-        let vault_root = std.sys.Fs.resolve(root) catch { _ => return "failed" }
-        if vault.path.contains(vault_root, real) { return "failed" }
-    }
+    if !vault.history.allowed(history, root, r.path) { return "failed" }
     let d = vault.disk.watched(root, r.path) ?? return "conflict"
     if d.stamp != r.stamp || d.read_only { return "conflict" }
     let at = position(r.action, d.text, r.before) ?? return "conflict"
