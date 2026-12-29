@@ -19,7 +19,7 @@ Local Markdown memory for AI agents. Agents can pick up a project, record decisi
 
 Build for agents first. Routine work should run through MCP with the desktop app closed. Keep the human workflow simple, with quick capture, search, review and recovery.
 
-For a new connection, [start with one project](#local-agent-access) using `--mcp-project FOLDER PROJECT --read-only`. Omit the final flag to let an agent maintain that project. BloodVault sends workflow instructions when the client connects. The client must call the tools and may have its own approval settings. BloodVault never monitors conversations or runs an agent in the background.
+On Mac, [try a disposable agent session](#disposable-agent-pilot-on-mac) before sharing any notes. For a new connection, [start with one project](#local-agent-access) using `--mcp-project FOLDER PROJECT --read-only`. Omit the final flag to let an agent maintain that project. BloodVault sends workflow instructions when the client connects. The client must call the tools and may have its own approval settings. BloodVault never monitors conversations or runs an agent in the background.
 
 1. **Resume.** Use the [automatic session briefing](#automatic-session-memory) or call `start_session` with a stable project name and a short description of the current task in `query`. Check the latest handoff and open tasks. Use [ranked recall](#retrieve-memories-from-an-agent) for relevant source passages and verify important details with `read_note`.
 2. **Coordinate.** [Check the task board](#coordinate-agents-on-a-project), claim work before starting and report progress. Complete, release or hand off each claim before leaving.
@@ -213,6 +213,18 @@ On Mac the app uses Apple's installed English word embeddings for passage simila
 Search runs locally on demand. It reads the saved vault in the background and discards the model vectors after each request. It does not download a model, call a hosted AI service or maintain a separate vector database. Each result quotes a passage from a saved note. Check the source before acting on a match. Specific topics usually work better than vague questions.
 
 The palette shows **Keywords only** on Windows and Linux or when the Mac word model cannot represent a query. **Partial semantic + keywords** means some passages exceeded the per-note embedding budget. Keyword matching still covers the remaining passages.
+
+## Disposable agent pilot on Mac
+
+Run the bundled check with Python 3.9 or later and Git from the Xcode command line tools. The desktop app can stay closed.
+
+```sh
+python3 "$HOME/Applications/BloodVault.app/Contents/Resources/pilot.py"
+```
+
+The built-in client uses MCP to solve a randomized planning task, save a decision and leave a handoff. The pilot checks project isolation, activity receipts, session hooks and recovery from a local encrypted backup. It prints a JSON report with `ok` and a list of passed checks. Exit code zero means all checks passed.
+
+To [try one agent over stdio](docs/pilot.md), add `--serve`. Each invocation uses fresh synthetic data. The pilot accepts no vault or remote arguments, installs no hooks and requires no account.
 
 ## Local agent access
 

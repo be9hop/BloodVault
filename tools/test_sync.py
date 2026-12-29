@@ -6,58 +6,9 @@ import plistlib
 import subprocess
 import sys
 import tempfile
-import threading
 import time
-from contextlib import contextmanager
 
-
-@contextmanager
-def connection(command, env):
-    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env,
-                            text=True, encoding="utf-8")
-    timer = threading.Timer(90, proc.kill)
-    timer.start()
-    serial = 0
-
-    def rpc(method, params, notify=False):
-        nonlocal serial
-        serial += 1
-        packet = dict(jsonrpc="2.0", method=method, params=params)
-        if not notify:
-            packet["id"] = serial
-        proc.stdin.write(json.dumps(packet) + "\n")
-        proc.stdin.flush()
-        if not notify:
-            reply = json.loads(proc.stdout.readline())
-            assert reply["id"] == serial, reply
-            return reply
-
-    def call(name, fail=False, **args):
-        if name == "list":
-            return {row["name"] for row in rpc("tools/list", {})["result"]["tools"]}
-        reply = rpc("tools/call", dict(name=name, arguments=args))
-        if fail:
-            assert "error" in reply or reply["result"].get("isError"), reply
-            return
-        result = reply["result"]
-        assert not result.get("isError"), result
-        text = result["content"][0]["text"]
-        return text if name == "read_note" else json.loads(text)
-
-    try:
-        rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
-                           "clientInfo": {"name": "sync-test", "version": "1"}})
-        rpc("notifications/initialized", {}, True)
-        yield call
-    finally:
-        proc.stdin.close()
-        try:
-            assert proc.wait(timeout=10) == 0
-        finally:
-            timer.cancel()
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+from mcp_client import connection
 
 
 def wait_for(reader, **fields):
