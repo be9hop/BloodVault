@@ -19,7 +19,7 @@ An independent, Mac-first workspace for Markdown notes shared with AI agents. [b
 
 BloodVault reads the folder in the background. Once indexing finishes, search, backlinks and tags cover the whole vault. Picture decoding and resizing also run in the background.
 
-BloodVault watches the folder while you work. Notes with no unsaved edits follow changes on disk. Edited tabs keep your text, and saving checks for conflicts. Press `F5` to rescan manually.
+BloodVault watches the folder while you work. For an isolated Markdown edit, the worker reads and parses just that note. Deletions, folder changes, multi-file batches and missed events trigger a full scan. Notes with no unsaved edits follow changes on disk. Edited tabs keep your text, and saving checks for conflicts. Press `F5` to rescan manually.
 
 ![Search over 5,000 notes](docs/search.png)
 
@@ -31,7 +31,7 @@ BloodVault watches the folder while you work. Notes with no unsaved edits follow
 - Find and replace in the open note, one match or all of them.
 - Runs the [Obsidian plugins](#obsidian-plugins) whose commands edit the open note.
 - `Ctrl+P` lists every command of the app with its key.
-- Dark and light theme.
+- Light and dark themes, with automatic macOS appearance switching.
 - Tabs, back and forward history, a closed tab can be reopened, and a tag list that filters the sidebar.
 - The tabs you left open in a vault are open when you come back to it, each at the line where you were reading.
 - Renaming a note rewrites the links that point to it. Give the new name with folders to move it. Following a plain link to a missing note creates it. A missing heading or block reference reports what could not be found.
@@ -145,6 +145,14 @@ So far the one tried with its real released code is [Sort and Permute lines](htt
 | `Ctrl+Shift+O` | Open another folder |
 
 `Ctrl` with a click, or the middle button, opens a link or a result in a new tab. On a Mac, read `Cmd` for `Ctrl`. Go back and forward with `Cmd+[` and `Cmd+]`. In the editor, `Cmd+Left/Right` moves to the ends of a line and `Cmd+Up/Down` to the ends of the document. Use `Option+Left/Right` to move by word and `Option+Backspace/Delete` to delete by word. Hold `Shift` while moving to select text.
+
+## Quick Capture on Mac
+
+Open a vault, press `Cmd+P` and choose **Quick Capture to Inbox**. Type a note, use Return for a new line and press `Cmd+Return` to save. Escape discards the draft. Each save creates a Markdown file such as `Inbox/2026-03-05 14-07-09.md` without switching tabs. A second capture in the same second gets a numbered suffix. Captures can be up to 64 KiB. If a save fails, the dialog keeps the draft available for correction.
+
+To capture from another app, choose **Enable global Quick Capture shortcut** in the command palette. Press `Cmd+Shift+Space` while BloodVault is running with a vault open. The shortcut starts off and can be disabled from the same palette. The dialog shows the destination before you save.
+
+BloodVault follows macOS appearance by default and keeps any previous light or dark selection. To resume automatic switching after choosing a theme, run **Follow macOS appearance** from the command palette.
 
 ## Build on macOS
 

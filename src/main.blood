@@ -1,7 +1,7 @@
 /// BloodVault: `bloodvault [FOLDER]` opens a window, `bloodvault --bench FOLDER` measures without one.
 namespace vault
 
-priv const VERSION: str = "0.7.0"
+priv const VERSION: str = "0.8.0"
 priv const USAGE: str = "usage: bloodvault [FOLDER]\n       bloodvault --bench FOLDER [QUERY ...]\n       bloodvault --mcp FOLDER\n       bloodvault --version\n"
 
 @derive(Copy, Eq, Show)
@@ -26,7 +26,7 @@ priv fn shell(s: vault.app.State, mut sh: ui.app.Shell<Win, vault.app.Msg>) {
     sh.on_change { info => .Window { w: info.w, h: info.h } }
 }
 
-priv fn window(root: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js } {
+priv fn window(root: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js, vault.work.Mac } {
     let inbox = std.sync.Channel.new<vault.work.Request>(1)
     let outbox = std.sync.Channel.new<vault.work.Reply>(1)
     defer std.sync.Channel.release(move inbox)
@@ -41,7 +41,7 @@ priv fn window(root: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, st
     }
 }
 
-priv fn window_loop(root: str, inbox: std.sync.Channel<vault.work.Request>, outbox: std.sync.Channel<vault.work.Reply>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js } {
+priv fn window_loop(root: str, inbox: std.sync.Channel<vault.work.Request>, outbox: std.sync.Channel<vault.work.Reply>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js, vault.work.Mac } {
     let dispatch = vault.work.Queue {}
     let r = ui.app.Runner.open<Win, vault.app.Msg>()
     let mac = !std.os.windows() && !std.os.linux()
@@ -49,7 +49,10 @@ priv fn window_loop(root: str, inbox: std.sync.Channel<vault.work.Request>, outb
     r.font(vault.page.BOLD_ITALIC, if mac { "HelveticaNeue-BoldItalic" } else { "SegoeUI-BoldItalic" })
     let s = vault.app.State.new()
     s.history = vault.history.home()
-    s.light = vault.work.light_kept()
+    let desktop = vault.work.Desktop {}
+    let theme = vault.work.theme_kept()
+    s.system_theme = mac && theme != "dark" && theme != "light"
+    s.light = theme == "light"
     s.mac = mac
     if !root.is_empty() {
         s.loading = true
@@ -62,6 +65,7 @@ priv fn window_loop(root: str, inbox: std.sync.Channel<vault.work.Request>, outb
     let quiet = vault.app.Quiet {}
     let session = ""
     let shown: u8 = 0
+    let memory_at: u64 = 0
     let clock = std.time.Timer.start()
     while r.next(mut s, shell, { _, st, mut v => vault.view.draw(st, mut v) }, vault.app.update) {
         let host = r.window_handle(.Main)
@@ -72,7 +76,9 @@ priv fn window_loop(root: str, inbox: std.sync.Channel<vault.work.Request>, outb
             focused = info.focused
             if !focused { s.autosave() } else if !s.root.is_empty() { s.jobs.push(.Refresh) }
         }
-        if quiet.due(s.unsaved_mark(), clock.elapsed_ns() / 1000000) { s.autosave() }
+        let ms = clock.elapsed_ns() / 1000000
+        if mac && desktop.tick(mut s, ms) { dirty = true }
+        if quiet.due(s.unsaved_mark(), ms) { s.autosave() }
         provide { vault.page.Metrics.Host(host) } {
             if !ready {
                 ready = true
@@ -100,16 +106,20 @@ priv fn window_loop(root: str, inbox: std.sync.Channel<vault.work.Request>, outb
                 session = now
             }
         }
-        let ram = (std.perf.rss_bytes() ?? 0) / 1048576
-        if ram != s.ram_mb { s.ram_mb = ram; dirty = true }
+        if ms >= memory_at {
+            memory_at = ms + 2000
+            let ram = (std.perf.rss_bytes() ?? 0) / 1048576
+            if ram != s.ram_mb { s.ram_mb = ram; dirty = true }
+        }
         // The editor can only take the keyboard once a frame has drawn it.
         if grab { grab = false; let _ = r.send(mut s, .Main, .Grab, vault.app.update) }
         if s.grab { s.grab = false; grab = true; dirty = true }
         if dirty { r.invalidate_all(); r.wake_now() }
         // Check promptly for worker replies, less often for file events and memory changes.
-        r.set_idle_wait_ms(if dispatch.busy() { 32 } else if s.unsaved_mark() != 0 { 200 } else if !s.root.is_empty() { 400 } else { 2000 })
+        r.set_idle_wait_ms(if dispatch.busy() { 32 } else if s.unsaved_mark() != 0 { 200 } else if !focused { 1500 } else if !s.root.is_empty() { 400 } else { 2000 })
         if s.done { r.request_quit() }
     }
+    if mac { let _ = vault.work.Mac.shortcut(2) }
     r.close()
     0
 }
@@ -174,7 +184,7 @@ pub fn main() -> u8 {
                 let root = if folder.is_empty() { vault.work.last_vault() } else {
                     vault.work.tidy(std.sys.Fs.resolve(folder) catch { std.sys.IoError { .. } => folder.clone() })
                 }
-                provide { std.os.Libc, ui.WindowHost, ui.desktop.Host.Live, vault.plugins.Js } { window(root) }
+                provide { std.os.Libc, ui.WindowHost, ui.desktop.Host.Live, vault.plugins.Js, vault.work.Mac } { window(root) }
             }
         }
     }

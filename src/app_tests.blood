@@ -1080,3 +1080,29 @@ test "history snapshots external changes and restores exact bytes only after con
         assert get(root, "crlf.md")? == "newer" && s.note_bad
     }
 }
+
+test "Mac capture and appearance commands preserve the active editor" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = start(tmp.path())?
+        s.mac = true
+        send(mut s, .ToggleMode)
+        send(mut s, .Edit(.Insert("mine ")))
+        let before = s.tabs[0].buf.text.clone()
+        send(mut s, .Commands)
+        send(mut s, .Query("Quick Capture to Inbox"))
+        send(mut s, .PickHere(false))
+        assert s.capture_requested && !s.shortcut_enabled && !s.shortcut_requested
+        assert s.tabs[0].dirty && s.tabs[0].buf.text == before
+        send(mut s, .Commands)
+        send(mut s, .Query("Enable global"))
+        send(mut s, .PickHere(false))
+        assert s.shortcut_requested
+        let cmds = ui.Cmds<vault.app.Msg>.new()
+        vault.app.update(mut s, .SystemTheme, mut cmds)
+        assert s.system_theme
+        vault.app.update(mut s, .ToggleTheme, mut cmds)
+        assert !s.system_theme && s.light
+    }
+}

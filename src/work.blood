@@ -73,18 +73,18 @@ priv fn theme_file() -> str needs { std.sys.Env } {
     std.path.join(std.path.join(dir, "BloodVault"), "theme.txt")
 }
 
-/// Whether the light theme was picked the last time.
-pub fn light_kept() -> bool needs { std.sys.Fs, std.sys.Env } {
+/// An absent preference follows the platform default.
+pub fn theme_kept() -> str needs { std.sys.Fs, std.sys.Env } {
     let file = theme_file()
-    if file.is_empty() { return false }
-    let data = std.sys.Fs.read_regular_bounded(file, 64) catch { std.sys.IoError { .. } => return false }
-    std.text.from_utf8_lossy(data.view_of()).trim() == "light"
+    if file.is_empty() { return "" }
+    let data = std.sys.Fs.read_regular_bounded(file, 64) catch { std.sys.IoError { .. } => return "" }
+    std.text.from_utf8_lossy(data.view_of()).trim().clone()
 }
 
-priv fn keep_theme(light: bool) needs { std.sys.Fs, std.sys.Env } {
+priv fn keep_theme(light: bool, system: bool) needs { std.sys.Fs, std.sys.Env } {
     let file = theme_file()
     if file.is_empty() { return }
-    let name: str = if light { "light\n" } else { "dark\n" }
+    let name: str = if system { "system\n" } else if light { "light\n" } else { "dark\n" }
     try {
         std.sys.Fs.make_dir_all(std.path.parent(file) ?? "")?
         std.sys.Fs.write_atomic(file, std.bytes.of_str(name))?
@@ -228,7 +228,7 @@ pub fn restore(mut s: vault.app.State, session: str) needs { std.sys.Fs } {
 priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64, mut q: Queue) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js } {
     match job {
         .Toggle(id) => toggle_plugin(mut s, id)
-        .Theme => keep_theme(s.light)
+        .Theme => keep_theme(s.light, s.system_theme)
         .Plugin { id, command } => run_plugin(mut s, id, command)
         .PickFolder => {
             if s.dirty_tabs() > 0 { s.say("Save your changes before opening another folder", true); return }
@@ -400,11 +400,14 @@ priv fn follow_disk(mut s: vault.app.State) needs { std.sys.Fs } {
     for i in 0..s.tabs.len() {
         if s.tabs[i].dirty { continue }
         let d = vault.disk.open(s.root, s.tabs[i].path) catch { std.sys.IoError { .. } => continue }
-        if d.stamp != s.tabs[i].stamp {
-            remember_tab(s, i) catch { _ => { s.say("Could not save the old version. Refresh paused for this note", true); continue } }
-            s.tabs[i].take(d)
-        }
+        follow_note(mut s, i, move d)
     }
+}
+
+priv fn follow_note(mut s: vault.app.State, i: u64, move d: vault.disk.Doc) needs { std.sys.Fs } {
+    if s.tabs[i].dirty || d.stamp == s.tabs[i].stamp { return }
+    remember_tab(s, i) catch { _ => { s.say("Could not save the old version. Refresh paused for this note", true); return } }
+    s.tabs[i].take(move d)
 }
 
 /// The daily note and template settings Obsidian keeps in the vault. They are only read.

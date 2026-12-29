@@ -28,3 +28,64 @@ test "a dropped picture cache discards pending images and late decode failures" 
         assert s.note.is_empty()
     }
 }
+
+test "single note events update links and clean tabs without rebuilding the vault" {
+    provide { std.sys.Host, ui.WindowHost, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let s = vault.app.State.new()
+        s.root = root.clone()
+        s.ix.put("Home.md", "before")
+        s.show("Home.md", vault.disk.Doc { text: "before" }, false, .None, false, .None)
+        let q = Queue {}
+        let epoch = s.pic_epoch
+        let event = watch.Event { path: "$root/Home.md", kind: .Update }
+        let temp = watch.Event { path: "$root/.Home.md.blood-tmp-123-1", kind: .Delete }
+        std.sys.Fs.write("$root/Home.md", std.bytes.of_str("[[Next]]\r\n"))?
+        let req = Request { root: root.clone(), op: .Poll, rev: s.ix_rev }
+        accept(mut s, 0, mut q, req, changes(root, [temp, event.clone()]))
+        assert !q.refresh && s.pic_epoch == epoch && s.ix_rev == req.rev + 1
+        assert s.tabs[0].buf.text == "[[Next]]\n" && s.tabs[0].crlf
+        std.sys.Fs.write("$root/Next.md", std.bytes.of_str("#tag"))?
+        req.rev = s.ix_rev
+        accept(mut s, 0, mut q, req, changes(root, [watch.Event { path: "$root/Next.md", kind: .Create }]))
+        let id = s.ix.find_path("Next.md") ?? vault.index.NONE
+        assert id != vault.index.NONE && s.ix.backlinks(id).len() == 1
+        s.tabs[0].buf.text = "unsaved"
+        s.tabs[0].touch()
+        std.sys.Fs.write("$root/Home.md", std.bytes.of_str("external"))?
+        req.rev = s.ix_rev
+        accept(mut s, 0, mut q, req, changes(root, [event.clone()]))
+        assert s.tabs[0].dirty && s.tabs[0].buf.text == "unsaved"
+        assert s.ix.notes[0].text == "external" && !q.refresh
+        s.ix.put("Home.md", "saved later")
+        s.ix_rev += 1
+        accept(mut s, 0, mut q, req, changes(root, [event]))
+        assert q.refresh && s.ix.notes[0].text == "saved later"
+    }
+}
+
+test "structural, ambiguous and linked events require a new snapshot" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$root/.obsidian")?
+        std.sys.Fs.write("$root/.obsidian/N.md", std.bytes.of_str("ignored"))?
+        std.sys.Fs.write("$root/N.md", std.bytes.of_str("note"))?
+        let event = watch.Event { path: "$root/N.md", kind: .Update }
+        assert changes(root, []) is .Events(false)
+        assert changes(root, [event.clone(), event.clone()]) is .Events(true)
+        assert changes(root, [watch.Event { path: "$root/N.md", kind: .Delete }]) is .Events(true)
+        for path in ["", "../N.md", ".obsidian/N.md", "photo.png", "missing.md", "folder"] {
+            assert changes(root, [watch.Event { path: "$root/$path", kind: .Update }]) is .Events(true)
+        }
+        if !std.os.windows() {
+            std.sys.Fs.symlink("$root/N.md", "$root/L.md")?
+            std.sys.Fs.symlink("$root/.obsidian", "$root/Link")?
+            assert changes(root, [watch.Event { path: "$root/L.md", kind: .Create }]) is .Events(true)
+            assert changes(root, [watch.Event { path: "$root/Link/N.md", kind: .Create }]) is .Events(true)
+        }
+    }
+}

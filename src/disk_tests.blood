@@ -173,3 +173,34 @@ test "local history keeps the last twenty snapshots per vault and path" {
         assert vault.history.versions(vault.history.folder(base, "a", "work/Home.md"))?.is_empty()
     }
 }
+
+test "capture preserves UTF-8 and uses a fresh path even within one second" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let now = std.time.utc(std.time.Timestamp { ns: 0 })
+        assert capture("", now, "test") is .Err(_)
+        assert capture(root, now, "   \n") is .Err(_)
+        assert capture(root, now, "a".repeat(CAPTURE_LIMIT + 1)) is .Err(_)
+        assert !std.sys.Fs.exists("$root/Inbox")?
+        assert capture(root, now, "café\n[[Home]]") is .Ok(_)
+        assert capture(root, now, "second") is .Ok(_)
+        assert std.sys.Fs.read_text("$root/Inbox/1970-01-01 00-00-00.md")? == "café\n[[Home]]"
+        assert std.sys.Fs.read_text("$root/Inbox/1970-01-01 00-00-00 2.md")? == "second"
+    }
+}
+
+test "capture refuses to create notes through a linked Inbox" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        if !std.os.windows() {
+            std.sys.Fs.make_dir_all("$root/Elsewhere")?
+            std.sys.Fs.symlink("$root/Elsewhere", "$root/Inbox")?
+            assert capture(root, std.time.utc(std.time.Timestamp { ns: 0 }), "secret") is .Err(_)
+            assert std.sys.Fs.list("$root/Elsewhere")?.is_empty()
+        }
+    }
+}

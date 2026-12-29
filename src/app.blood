@@ -144,6 +144,9 @@ pub enum Msg {
     ReplaceOne
     ReplaceAll
     ToggleTheme
+    SystemTheme
+    QuickCapture
+    ToggleShortcut
     /// The mouse went over text, a link or something else.
     Pointer { shape: u8 }
     /// Show the picture uploaded as `slot` over the whole window.
@@ -190,7 +193,7 @@ pub enum Job {
     Copy { text: str }
     Paste
     Search
-    /// Write down whether the light theme is on.
+    /// Remember the selected appearance mode.
     Theme
     Quit
 }
@@ -336,6 +339,10 @@ pub struct State {
     /// Notes whose tabs were closed, the last one at the end.
     pub closed: Vec<str> = []
     pub light: bool = false
+    pub system_theme: bool = false
+    pub capture_requested: bool = false
+    pub shortcut_requested: bool = false
+    pub shortcut_enabled: bool = false
     /// The shape the mouse pointer should have.
     pub pointer: u8 = 0
     /// The picture shown large, by the slot it was uploaded to.
@@ -1309,7 +1316,10 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .ReplaceText(text) => if s.find is .Some(_) { s.set_swap(move text) }
         .ReplaceOne => s.replace_one()
         .ReplaceAll => s.replace_all()
-        .ToggleTheme => { s.light = !s.light; s.jobs.push(.Theme) }
+        .QuickCapture => if s.mac && !s.loading && !s.root.is_empty() { s.capture_requested = true }
+        .ToggleShortcut => if s.mac && !s.loading && !s.root.is_empty() { s.shortcut_requested = true }
+        .SystemTheme => if s.mac { s.system_theme = true; s.jobs.push(.Theme) }
+        .ToggleTheme => { s.system_theme = false; s.light = !s.light; s.jobs.push(.Theme) }
         .Pointer(shape) => s.pointer = shape
         .Zoom(slot) => s.zoomed = .Some(slot)
         .Commands => if s.palette is .Some(_) && s.commanding { s.palette = .None; s.focus_editor(mut cmds) } else if s.dialog is .None && !s.root.is_empty() {
@@ -1526,6 +1536,13 @@ priv fn State.app_commands(s: State) -> Vec<(str, str, str)> {
         out.push(("close", "Close this tab", "Ctrl+W"))
     }
     if !s.closed.is_empty() { out.push(("reopen", "Reopen the closed tab", "Ctrl+Shift+T")) }
+    if s.mac {
+        if !s.system_theme { out.push(("system-theme", "Follow macOS appearance", "")) }
+        if !s.root.is_empty() && !s.loading {
+            out.push(("capture", "Quick Capture to Inbox", if s.shortcut_enabled { "Ctrl+Shift+Space" } else { "" }))
+            out.push(("shortcut", if s.shortcut_enabled { "Disable global Quick Capture shortcut" } else { "Enable global Quick Capture shortcut" }, ""))
+        }
+    }
     out.push(("theme", if s.light { "Use the dark theme" } else { "Use the light theme" }, ""))
     out.push(("side", "Show or hide the sidebar", "Ctrl+\\"))
     out.push(("info", "Show or hide the backlinks", ""))
@@ -1555,6 +1572,9 @@ priv fn command_msg(id: str) -> Msg {
         "history" => .History(0)
         "close" => .CloseActive
         "reopen" => .Reopen
+        "capture" => .QuickCapture
+        "shortcut" => .ToggleShortcut
+        "system-theme" => .SystemTheme
         "theme" => .ToggleTheme
         "side" => .ToggleSide
         "info" => .ToggleInfo

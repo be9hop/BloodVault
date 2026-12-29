@@ -199,7 +199,12 @@ pub fn Index.backlinks(ix: Index, id: u32) -> Vec<Back> {
 
 /// Adds or replaces the note at `path`.
 pub fn Index.put(mut ix: Index, path: str, move text: str) {
-    let fresh = Note.new(path, move text)
+    ix.put_note(Note.new(path, move text))
+}
+
+/// Install an already parsed note, including one prepared by the watcher.
+pub fn Index.put_note(mut ix: Index, move fresh: Note) {
+    let path = fresh.path.clone()
     if ix.find_path(path) is .Some(id) {
         let i = id.to_u64()
         let same_alias = ix.notes[i].aliases == fresh.aliases

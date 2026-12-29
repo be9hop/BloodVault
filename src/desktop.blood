@@ -1,0 +1,76 @@
+/// AppKit is called only on the window thread.
+namespace vault.work
+
+pub extern service Mac {
+    fn light() -> i32 = "bv_mac_light"
+    fn shortcut(action: i32) -> i32 = "bv_mac_shortcut"
+    fn requested() -> i32 = "bv_mac_requested"
+    fn prompt(folder: [u8], error: [u8]) -> u64 = "bv_mac_prompt"
+    fn read(mut out: [u8]) -> u64 = "bv_mac_read"
+    fn finish() = "bv_mac_finish"
+}
+
+priv fn prompt(mut s: vault.app.State) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    defer Mac.finish()
+    let error = ""
+    loop {
+        let n = Mac.prompt(std.bytes.of_str(s.root), std.bytes.of_str(error))
+        if n == 0 { return }
+        if n > vault.disk.CAPTURE_LIMIT + 1 { error = "Shorten the note to 64 KiB or less"; continue }
+        let buf = std.bytes.Bytes.zeroed(n)
+        let out: [u8] = buf.slice_mut(0u64, n)
+        if Mac.read(mut out) != n - 1 { error = "Could not read the draft"; continue }
+        let text = std.text.from_utf8_lossy(buf.into_vec().view_of()[0..n - 1])
+        let now = std.time.local(std.sys.Clock.wall()) catch {
+            std.sys.IoError { .. } => { error = "Could not read the local time"; continue }
+        }
+        match vault.disk.capture(s.root, now, text) {
+            .Err(reason) => error = move reason
+            .Ok(path) => {
+                learn(mut s, path, text)
+                if s.palette.is_some() && !s.commanding { s.jobs.push(.Search) }
+                s.say("Captured $path")
+                return
+            }
+        }
+    }
+}
+
+pub struct Desktop {
+    restored: bool = false
+    appearance_at: u64 = 0
+}
+
+pub fn Desktop.tick(mut d: Desktop, mut s: vault.app.State, ms: u64) -> bool needs { Mac, std.sys.Fs, std.sys.Clock } {
+    let dirty = false
+    if s.system_theme && ms >= d.appearance_at {
+        d.appearance_at = ms + 500
+        let light = Mac.light() == 1
+        if light != s.light { s.light = light; dirty = true }
+    }
+    let requested = Mac.requested() == 1
+    if s.root.is_empty() || s.loading || s.done {
+        s.capture_requested = false
+        return dirty
+    }
+    if !d.restored || s.shortcut_requested {
+        let action: i32 = if !s.shortcut_requested { -1 } else if s.shortcut_enabled { 0 } else { 1 }
+        d.restored = true
+        s.shortcut_requested = false
+        let result = Mac.shortcut(action)
+        if result < 0 { s.say("Could not change the shortcut. Check macOS keyboard shortcuts", true) }
+        else {
+            s.shortcut_enabled = result == 1
+            if action == 1 { s.say("Quick Capture enabled with Cmd+Shift+Space") }
+            if action == 0 { s.say("Global Quick Capture shortcut disabled") }
+        }
+        dirty = true
+    }
+    if requested && s.dialog is .None { s.capture_requested = true }
+    if s.capture_requested && s.dialog is .None {
+        s.capture_requested = false
+        prompt(mut s)
+        dirty = true
+    }
+    dirty
+}

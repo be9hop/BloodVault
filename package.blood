@@ -1,19 +1,19 @@
 /// BloodVault: a native Markdown vault app.
 Package {
     name: "bloodvault"
-    version: "0.7.0"
+    version: "0.8.0"
     src: "src"
     entry: "vault.main"
     toolchain: "0.0.25"
     caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
     // The app has a window of its own, so Windows should not add a console.
-    // c/ and vendor/quickjs are the JavaScript engine that runs Obsidian plugins.
+    // QuickJS runs plugins. The desktop bridge uses AppKit only on macOS.
     ffi: Ffi {
-        symbols: ["bv_js_*"]
+        symbols: ["bv_js_*", "bv_mac_*"]
         common: Link { c_sources: ["vendor/quickjs/quickjs-amalgam.c", "c/bv_js.c"], include_dirs: ["c", "vendor/quickjs"] }
-        windows: Link { c_flags: ["-std=c11", "-D_CRT_SECURE_NO_WARNINGS", "-w"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
-        macos: Link { c_flags: ["-std=c11", "-w"] }
-        linux: Link { c_flags: ["-std=gnu11", "-w"] }
+        windows: Link { c_sources: ["c/bv_mac_stub.c"], c_flags: ["-std=c11", "-D_CRT_SECURE_NO_WARNINGS", "-w"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+        macos: Link { c_sources: ["c/bv_mac.m"], c_flags: ["-std=c11", "-fobjc-arc", "-w"], frameworks: ["AppKit", "Carbon"] }
+        linux: Link { c_sources: ["c/bv_mac_stub.c"], c_flags: ["-std=gnu11", "-w"] }
     }
     grants: [Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }]
     deps: [

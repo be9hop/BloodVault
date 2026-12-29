@@ -32,6 +32,7 @@ pub enum Reply {
     Failed { why: str }
     Image { pixels: Pixels }
     Events { changed: bool }
+    Note { parsed: vault.index.Note, doc: vault.disk.Doc }
 }
 
 pub fn Queue.check_epoch(mut q: Queue, s: vault.app.State) {
@@ -53,7 +54,7 @@ priv fn Queue.next(mut q: Queue, s: vault.app.State, poll: bool) -> Option<Reque
         q.refresh = false
         return .Some(Request { root: s.root.clone(), op: .Refresh, rev: s.ix_rev })
     }
-    if poll { return .Some(Request { root: s.root.clone(), op: .Poll, rev: 0 }) }
+    if poll { return .Some(Request { root: s.root.clone(), op: .Poll, rev: s.ix_rev }) }
     if q.pictures.try_remove(0) is .Some(path) {
         return .Some(Request { root: s.root.clone(), op: .Picture(path.clone()), rev: s.pic_epoch })
     }
@@ -101,6 +102,23 @@ priv fn accept(mut s: vault.app.State, host: u64, mut q: Queue, req: Request, mo
         .Failed(why) => if req.op is .Load { s.say("That folder could not be read: $why", true) }
         .Image(p) => if req.rev == s.pic_epoch && req.op is .Picture(path) { upload(mut s, path, host, p) }
         .Events(changed) => if changed { q.refresh = true }
+        .Note { parsed, doc } => {
+            // A save could have landed while this file was being read.
+            if req.rev != s.ix_rev || s.skipped > 0 { q.refresh = true; return }
+            let path = parsed.path.clone()
+            let changed = true
+            if s.ix.find_path(path) is .Some(id) {
+                let old = s.ix.notes[id.to_u64()]
+                if old.path != path { q.refresh = true; return }
+                changed = !same_text(old.text, parsed.text)
+            }
+            if changed {
+                s.ix.put_note(move parsed)
+                s.ix_rev += 1
+                if s.palette.is_some() && !s.commanding { s.jobs.push(.Search) }
+            }
+            if s.tab_of(path) is .Some(i) { follow_note(mut s, i, move doc) }
+        }
     }
 }
 
@@ -130,7 +148,7 @@ pub fn Queue.busy(q: Queue) -> bool { q.active.is_some() }
 pub fn pump(mut s: vault.app.State, host: u64, mut q: Queue, inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Reply>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js } {
     let dirty = drain(mut s, host, mut q)
     if outbox.try_recv() is .Ok(reply) && q.active is .Some(req) {
-        if !(req.op is .Poll) { dirty = true }
+        if !(req.op is .Poll) || reply is .Note { .. } { dirty = true }
         accept(mut s, host, mut q, req, move reply)
         q.active = .None
         if drain(mut s, host, mut q) { dirty = true }
@@ -142,6 +160,30 @@ pub fn pump(mut s: vault.app.State, host: u64, mut q: Queue, inbox: std.sync.Cha
         let _ = inbox.send(move req)
     }
     dirty
+}
+
+/// Handle a single note without walking the vault. The hidden temporary
+/// sibling left by an atomic rename is outside the index. Structural or
+/// ambiguous batches still go through a full snapshot.
+priv fn changes(root: str, events: Vec<watch.Event>) -> Reply needs { std.sys.Fs } {
+    if events.is_empty() { return .Events(false) }
+    let prefix = std.text.replace_ascii_byte(tidy(root), '\\', '/')
+    if !prefix.ends_with("/") { prefix.push("/") }
+    let path = ""
+    for event in events {
+        if !std.os.windows() && event.path.contains("\\") { return .Events(true) }
+        let full = std.text.replace_ascii_byte(tidy(event.path), '\\', '/')
+        if !full.starts_with(prefix) { return .Events(true) }
+        let rel = full[prefix.len()..full.len()].clone()
+        if rel.is_empty() { return .Events(true) }
+        let leaf = vault.path.file_name(rel)
+        if leaf.starts_with(".") && leaf.contains(".blood-tmp-") && !vault.path.is_markdown(leaf) && !vault.path.is_picture(leaf) { continue }
+        if event.kind == .Delete || !path.is_empty() { return .Events(true) }
+        path = move rel
+    }
+    if path.is_empty() { return .Events(false) }
+    let doc = vault.disk.watched(root, path) ?? return .Events(true)
+    .Note { parsed: vault.index.Note.new(path, doc.text.clone()), doc: move doc }
 }
 
 /// Attach before the first scan so changes during indexing are observable.
@@ -161,7 +203,9 @@ priv fn serve(first: Request, inbox: std.sync.Channel<Request>, outbox: std.sync
             let now = std.sys.Clock.now()
             let due = (!attached || w.count() == 0 || w.watch_errors() > 0) && now - last >= 15000000000
             if due { last = now }
-            Reply.Events(n > 0 || lost > 0 || due)
+            if lost > 0 || due { Reply.Events(true) }
+            else if n > 0 { changes(req.root, events) }
+            else { Reply.Events(false) }
         } else { execute(req) }
         if outbox.send(move reply) is .Err(_) { return .None }
         req = inbox.recv() catch { _ => return .None }
