@@ -25,7 +25,7 @@ Build for agents first. Routine work should run through MCP with the desktop app
 2. **Coordinate.** [Check the task board](#coordinate-agents-on-a-project), claim work before starting and report progress. Complete, release or hand off each claim before leaving.
 3. **Maintain memory.** Call `remember` when a decision changes, a durable preference emerges or you need to create a task. Reuse the same key. Keep entries concise and leave out secrets and raw conversations.
 4. **Consolidate.** [Merge duplicates](#consolidate-project-memory) and verify conflicting statements before retiring an outdated record.
-5. **Hand off.** Call `end_session` with progress, blockers and next steps. The next agent can resume without a manual recap.
+5. **Hand off.** Call `end_session` with progress, blockers and next steps. BloodVault runs [project maintenance](#background-maintenance) after saving the handoff.
 
 Agents can maintain these records without waiting for desktop approval. Changes to ordinary notes still go through [review](#review-proposed-changes).
 
@@ -235,7 +235,7 @@ Choose a vault you are comfortable sharing with the connected client and its AI 
 | `get_backlinks` | `path` | Notes linking to that exact path |
 | `get_tasks` | None | Open Markdown checkboxes |
 
-These five tools are read-only. Each read rebuilds the index from saved files to pick up external edits. Search, backlink and task lists include up to 40 entries with one-based line numbers and excerpts of up to 512 bytes. Reads are limited to 64 KiB per selection. Use a heading or block for larger notes. Test the protocol against a disposable vault with `python3 tools/test_mcp.py dist/BloodVault.app/Contents/MacOS/BloodVault`.
+These five tools are read-only. Each MCP connection keeps an in-memory index. Before a lookup, BloodVault checks saved content, drops missing or unreadable notes and parses only new or changed files. It refreshes links and tag counts when notes change. Closing the connection discards the index. Search, backlink and task lists include up to 40 entries with one-based line numbers and excerpts of up to 512 bytes. Reads are limited to 64 KiB per selection. Use a heading or block for larger notes. Test the protocol against a disposable vault with `python3 tools/test_mcp.py dist/BloodVault.app/Contents/MacOS/BloodVault`.
 
 ### Automatic session memory
 
@@ -307,6 +307,36 @@ When a new fact, preference or decision repeats existing text in the same projec
 
 Both records must still be active, verified, and in the same project and category. BloodVault snapshots the retired text and leaves a Markdown redirect at its original path. The activity log records the change. Redirects remain inspectable via `read_note` and are excluded from briefings, project context and memory recall. Ordinary notes, tasks and handoffs are outside consolidation.
 
+### Background maintenance
+
+A successful `end_session` in agent mode runs one cleanup pass for that project. The optional `SessionEnd` hook also runs one pass before updating the checkpoint. `Stop` only updates the checkpoint. No agent or open window is needed for scheduled runs.
+
+Each pass checks local receipts and makes up to ten changes. It rechecks the saved revision under the vault's write lock before each change.
+
+- Exact duplicates of a fact, preference or decision redirect to the most important copy, newest on ties. Possible conflicts stay active for review with `consolidate_memories`.
+- Completed tasks become eligible for archiving 30 days after their last verified revision. Historical handoffs become eligible after 90 days. Open tasks, handoffs with unchecked tasks, `latest`, `auto-checkpoint`, high-importance records and durable knowledge never age out.
+- Archiving adds a marker to the Markdown at its original path and saves the prior version in history. Archives leave active context, task boards and ranked recall. Ordinary Markdown search and `read_note` can still find them. Unverified files are skipped.
+
+Call `maintain_memories` with `{"project":"store"}` to preview or add `"apply":true` to run it. The report lists actions, paths and counts without note text. Check `failed` before retrying and leave `deferred` items for a later pass. The `maintenance` field in an `end_session` result carries the same report. If unavailable, check maintenance separately. The handoff is already saved.
+
+To recover an entry, call `project_context` with `{"project":"store","archived_only":true}`. Pass the returned project, kind, key and archived revision to `restore_memory`.
+
+```json
+{"project":"store","kind":"task","key":"verify-import","revision":"REPLACE_WITH_ARCHIVED_REVISION"}
+```
+
+Restoring starts a fresh age window and preserves task status and progress. Use `include_done` to see a restored completed task.
+
+#### Optional daily run on macOS
+
+Use the same local account, state directory and vault as the agent. Preview the project first. Add `--apply` to make changes. The command returns JSON and exits with a nonzero status on failure.
+
+```sh
+"$HOME/Applications/BloodVault.app/Contents/MacOS/BloodVault" --maintain "$HOME/Documents/Agent Notes" store
+```
+
+For unattended cleanup, the [LaunchAgent example](docs/maintenance.example.plist) runs with `--apply` every 86,400 seconds while logged in. BloodVault does not install it. Replace both absolute paths and the project slug. Give each project a unique label. Save the file as `~/Library/LaunchAgents/<label>.plist` and load it with `launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/<label>.plist"`. To stop it, use `launchctl bootout "gui/$(id -u)/<label>"` and remove that plist.
+
 ### Maintain shared project memory
 
 In `--mcp-agent` mode, call `project_context` with `{}` to discover recent work or filter by `project`, `kind` and `key`. For example, use the following arguments to resume one project.
@@ -376,7 +406,7 @@ Use nonblank UTF-8 text and LF line endings. Each text field is limited to 4096 
 
 The tool returns a string `id` and `pending` status. The client can call `proposal_status` with that ID. Unsaved edits in the reviewing window block approval. If the saved note has changed, the request ends in `conflict` and the agent must propose a fresh edit. BloodVault snapshots existing notes before applying edits. Check the note and its history if the log shows `failed`, `invalid` or a persistent `applying` state after an interruption. BloodVault never automatically replays an approval.
 
-The log covers queued changes, memory writes, task coordination, superseded records and their outcomes. Reads and invalid submissions are not logged. Pending requests include the proposed text and any passage to replace. After a decision, the local receipt retains metadata including the path, client, times and outcome. Receipts have no automatic expiry. On Mac these unencrypted files live under `~/.local/state/BloodVault/approvals` by default, separate from note history. This workflow governs the BloodVault MCP tools only. An agent with direct filesystem access can still edit files independently.
+The log covers queued changes, memory writes, task coordination, superseded records, archives, restores and their outcomes. Reads and invalid submissions are not logged. Pending requests include the proposed text and any passage to replace. After a decision, the local receipt retains metadata including the path, client, times and outcome. Receipts have no automatic expiry. On Mac these unencrypted files live under `~/.local/state/BloodVault/approvals` by default, separate from note history. This workflow governs the BloodVault MCP tools only. An agent with direct filesystem access can still edit files independently.
 
 ## Other platforms
 

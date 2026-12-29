@@ -1,0 +1,92 @@
+namespace vault.agent
+
+test "only inactive tasks and historical handoffs age out" {
+    let e = example("previous", "test", "task")
+    e.revision = "1000000000"
+    assert !stale(e, 99999999)
+    e.done = true
+    assert !stale(e, 30 * 86400)
+    assert stale(e, 30 * 86400 + 1)
+    e.work = .Some(Work { state: "claimed" })
+    assert !stale(e, 99999999)
+    e.work = .None
+    e.done = false
+    e.kind = "handoff"
+    assert !stale(e, 90 * 86400)
+    assert stale(e, 90 * 86400 + 1)
+    e.text = "Remaining work\n- [ ] Verify deployment"
+    assert !stale(e, 99999999)
+    e.text = "Completed work\n- [x] Verify deployment"
+    assert stale(e, 99999999)
+    e.importance = "high"
+    assert !stale(e, 99999999)
+    e.importance = "normal"
+    for revision in ["0", "bad", "18446744073709551615"] {
+        e.revision = revision.clone()
+        assert !stale(e, 99999999)
+    }
+    e.revision = "1000000000"
+    for key in ["latest", "auto-checkpoint"] {
+        e.key = key.clone()
+        assert !stale(e, 99999999)
+    }
+    e.key = "previous"
+    for kind in ["fact", "preference", "decision"] {
+        e.kind = kind.clone()
+        assert !stale(e, 99999999)
+    }
+}
+
+test "maintenance archives only verified records, preserves history and requires a fresh revision to restore" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = "${tmp.path()}/notes"
+        let history = "${tmp.path()}/history"
+        std.sys.Fs.make_dir_all(root)?
+        let dir = vault.approvals.location(history, root)?
+        vault.approvals.prepare(dir)?
+        let id = "1000000000"
+        let path = "Agent Memory/mac/task/pack.md"
+        let a = MemoryWrite { project: "mac", key: "pack", kind: "task", text: "Ship the build", done: true, importance: "low" }
+        let body = document(a, id, .Some(Work { state: "done", progress: "Delivered" }))
+        assert vault.disk.store_memory(root, path, body, .None, history, dir) is .Done(_)
+        vault.approvals.exclusive("$dir/$id.json", vault.approvals.Request {
+            id: id.clone(), client: "fixture", action: "remember", path: path.clone(), before: "", text: "", stamp: std.hash.xxh64(body, 0),
+            line: 9, submitted: "", status: "applied" })?
+        let q = MaintenanceQuery { project: "mac" }
+        let plan = maintain(history, root, "test", q)?
+        assert plan.eligible == 1 && plan.archived == 0 && plan.items[0].status == "planned"
+        assert std.sys.Fs.read_text("$root/$path")? == body
+        q.apply = true
+        let report = maintain(history, root, "test", q)?
+        assert report.archived == 1 && report.failed == 0
+        assert maintain(history, root, "test", q)?.eligible == 0
+        let versions = vault.history.folder(history, root, path)
+        let ids = vault.history.versions(versions)?
+        assert ids.len() == 1 && vault.history.read(versions, ids[0])?.text == body
+        let archived = std.sys.Fs.read_text("$root/$path")?
+        assert archived.contains("bloodvault_archived: true")
+        let rows: Vec<Entry> = []
+        assert collect(root, dir, ContextQuery { include_done: true }, mut rows)? == 0
+        assert rows.is_empty()
+        assert collect(root, dir, ContextQuery { archived_only: true }, mut rows)? == 0
+        assert rows.len() == 1 && rows[0].archived && rows[0].done
+        a.revision = rows[0].revision.clone()
+        assert remember(history, root, "test", a).is_error()
+        let r = Restore { project: "mac", key: "pack", kind: "task", revision: id }
+        assert change_archive(history, root, "test", r, false).is_error()
+        r.revision = rows[0].revision.clone()
+        std.sys.Fs.write("$root/$path", std.bytes.of_str("Manual edit"))?
+        assert change_archive(history, root, "test", r, false).is_error()
+        assert std.sys.Fs.read_text("$root/$path")? == "Manual edit"
+        std.sys.Fs.write("$root/$path", std.bytes.of_str(archived))?
+        assert !change_archive(history, root, "test", r, false).is_error()
+        assert change_archive(history, root, "test", r, false).is_error()
+        let active: Vec<Entry> = []
+        assert collect(root, dir, ContextQuery { include_done: true }, mut active)? == 0
+        assert active.len() == 1 && active[0].text == a.text && active[0].done && active[0].importance == "low"
+        assert active[0].work is .Some(w) && w.progress == "Delivered" && w.state == "done"
+        assert maintain(history, root, "test", q)?.eligible == 0
+    }
+}

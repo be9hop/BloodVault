@@ -204,3 +204,28 @@ test "capture refuses to create notes through a linked Inbox" {
         }
     }
 }
+
+test "MCP refresh reuses unchanged notes, relinks edits and drops missing files" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let ix = vault.index.build([], [])
+        put(root, "Home.md", "[[Plan]]")?
+        put(root, "Plan.md", "goal")?
+        assert refresh(root, mut ix)? == 2
+        assert refresh(root, mut ix)? == 0
+        assert ix.backlinks(ix.find_path("Plan.md") ?? 9).len() == 1
+        put(root, "Home.md", "[[Work]]")?
+        assert refresh(root, mut ix)? == 1
+        assert ix.backlinks(ix.find_path("Plan.md") ?? 9).is_empty()
+        std.sys.Fs.remove("$root/Plan.md")?
+        put(root, "Work.md", "goal")?
+        assert refresh(root, mut ix)? == 1
+        assert ix.find_path("Plan.md").is_none()
+        assert ix.backlinks(ix.find_path("Work.md") ?? 9).len() == 1
+        std.sys.Fs.remove("$root/Home.md")?
+        assert refresh(root, mut ix)? == 0
+        assert ix.len() == 1 && ix.backlinks(0).is_empty()
+    }
+}

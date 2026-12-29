@@ -88,13 +88,24 @@ priv fn briefing(history: str, root: str, project: str, query: str = "", worker:
     out
 }
 
+@derive(std.Json)
+priv struct Finished { status: str, path: str, revision: str, maintenance: Option<Sweep> }
+
 priv fn finish(history: str, root: str, client: str, a: Finish) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
     if a.progress.trim().is_empty() { return .error("Summarize actual progress") }
     let body = "Progress\n${a.progress}"
     if !a.blockers.trim().is_empty() { body.push("\n\nBlockers\n${a.blockers}") }
     if !a.next_steps.trim().is_empty() { body.push("\n\nNext steps\n${a.next_steps}") }
-    remember(history, root, client, MemoryWrite { project: a.project.clone(), kind: "handoff", key: "latest",
+    let result = remember(history, root, client, MemoryWrite { project: a.project.clone(), kind: "handoff", key: "latest",
         text: move body, revision: a.revision.clone() })
+    // The handoff commits independently. A failed sweep must never cause a retry of the write.
+    if !result.is_error() && result.content[0] is .Text(raw) {
+        let saved: Written = std.json.decode(raw) catch { _ => return result }
+        let report = (try { maintain(history, root, client, MaintenanceQuery { project: a.project.clone(), apply: true })? }).ok()
+        return mcp.Tool.Result.text(std.json.encode(Finished {
+            status: saved.status.clone(), path: saved.path.clone(), revision: saved.revision.clone(), maintenance: move report }))
+    }
+    result
 }
 
 /// Save a derived project checkpoint separately from the agent's narrative.
@@ -117,7 +128,7 @@ priv fn checkpoint(history: str, root: str, project: str) -> bool needs { std.sy
         body.push("- $state ${e.key} (${e.updated}, revision ${e.revision})\n")
         count += 1
     }
-    if count == 0 { return true }
+    if count == 0 && revision.is_empty() { return true }
     !remember(history, root, "session-hook", MemoryWrite { project: project.clone(), kind: "handoff",
         key: "auto-checkpoint", text: "Recent project activity\n$body", revision: move revision }).is_error()
 }
@@ -188,7 +199,11 @@ priv fn run_hook(folder: str, project: str, workspace: str, history: str) -> boo
             std.sys.Stdio.write_out(std.json.encode(output))?
             true
         }
-        "Stop" | "SessionEnd" => checkpoint(history, root, project)?
+        "Stop" => checkpoint(history, root, project)?
+        "SessionEnd" => {
+            let report = maintain(history, root, "session-hook", MaintenanceQuery { project: project.clone(), apply: true })?
+            checkpoint(history, root, project)? && report.failed == 0
+        }
         _ => false
     }
 }

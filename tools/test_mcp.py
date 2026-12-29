@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import plistlib
 from pathlib import Path
 import subprocess
 import sys
@@ -305,6 +306,64 @@ def ranking_checks(call, binary, vault, base, env, state):
                    if f.is_file() and not f.is_symlink())
 
 
+def maintenance_checks(call, binary, vault, base, env):
+    def tool(name, **params):
+        return json.loads(call(name, project="store", **params))
+
+    def save(key, text, **params):
+        return tool("remember", kind="fact", key=key, text=text, **params)
+
+    def duplicate(key):
+        rev = save(key, "Temporary " + key)["revision"]
+        return save(key, "Storage: Oak", revision=rev)
+
+    call("maintain_memories", project="../store", apply=True, error=True)
+    call("maintain_memories", project="store", scope="all", error=True)
+    call("restore_memory", project="store", kind="fact", key="unsafe", revision="1", error=True)
+    assert tool("project_context", archived_only=True)["items"] == []
+    main = save("primary", "Storage: Oak", importance="high")
+    other = save("alternative", "Storage: Ash")
+    for i in range(11):
+        duplicate(f"copy-{i}")
+    manual = vault / save("manual", "Temporary manual")["path"]
+    manual.write_text("Human text")
+    files = {p: p.read_bytes() for p in manual.parent.glob("*.md")}
+    report = tool("maintain_memories")
+    assert report["eligible"] == 11 and report["conflicts"] == 1 and report["skipped"] == 1, report
+    assert not report["applied"] and report["deferred"] == 1 and len(report["items"]) == 10
+    assert all(x["keep"] == main["path"] and x["status"] == "planned" for x in report["items"])
+    assert "Storage:" not in json.dumps(report)
+    template = Path(__file__).resolve().parents[1] / "docs/maintenance.example.plist"
+    args = plistlib.loads(template.read_bytes())["ProgramArguments"]
+    args[0], args[2] = binary, vault
+
+    def cli(argv):
+        result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10, check=True)
+        return json.loads(result.stdout)
+
+    assert cli(args[:-1]) == report
+    assert files == {p: p.read_bytes() for p in manual.parent.glob("*.md")}
+    run = cli(args)
+    assert run["merged"] == 10 and run["deferred"] == 1 and not run["failed"]
+    assert tool("maintain_memories")["eligible"] == 1
+    call("end_session", project="store", progress="Stale", revision="1", error=True)
+    assert tool("maintain_memories")["eligible"] == 1
+    saved = tool("end_session", progress="Finished the review")
+    assert saved["status"] == "created" and saved["maintenance"]["merged"] == 1, saved
+    assert tool("maintain_memories", apply=True)["eligible"] == 0
+    duplicate("hook-copy")
+    for event, count in [("Stop", 1), ("SessionEnd", 0)]:
+        packet = dict(hook_event_name=event, cwd=str(base))
+        subprocess.run([binary, "--session-hook", vault, "store", base], env=env, check=True,
+                       input=json.dumps(packet), text=True, capture_output=True, timeout=5)
+        assert tool("maintain_memories")["eligible"] == count
+    duplicate("explicit-copy")
+    assert tool("maintain_memories", apply=True)["merged"] == 1
+    assert manual.read_text() == "Human text"
+    assert {r["revision"] for r in tool("project_context", kind="fact")["items"]} == {
+        main["revision"], other["revision"]}
+
+
 def coordination_checks(binary, base):
     """Use independent MCP connections with identical client names."""
     vault = base / "Coordination"
@@ -505,13 +564,14 @@ def verify(binary, base, mode):
         if automatic:
             assert "project_context" in init["instructions"] and "remember" in init["instructions"]
             names |= {"project_context", "remember", "start_session", "end_session",
-                      "task_board", "claim_task", "update_task",
+                      "maintain_memories", "restore_memory", "task_board", "claim_task", "update_task",
                       "consolidate_memories", "supersede_memory"}
         if proposals:
             names |= {"propose_change", "proposal_status"}
         assert {t["name"] for t in tools} == names
         for t in tools:
-            assert t["annotations"]["readOnlyHint"] == (t["name"] not in ("propose_change", "remember", "claim_task", "update_task", "end_session", "consolidate_memories", "supersede_memory"))
+            assert ("archived_only" in t["inputSchema"].get("properties", {})) == (t["name"] == "project_context")
+            assert t["annotations"]["readOnlyHint"] == (t["name"] not in ("propose_change", "remember", "maintain_memories", "restore_memory", "claim_task", "update_task", "end_session", "consolidate_memories", "supersede_memory"))
         # A client can try to call an unadvertised tool directly.
         for forbidden in ["approve_change", "write_note", "reject_change"]:
             request("tools/call", {"name": forbidden, "arguments": {}}, refused=True)
@@ -519,8 +579,9 @@ def verify(binary, base, mode):
             agent_checks(call, vault, state, base, binary, env)
             session_checks(call, binary, vault, env, base, state)
             ranking_checks(call, binary, vault, base, env, state)
+            maintenance_checks(call, binary, vault, base, env)
         else:
-            for name in ["task_board", "claim_task", "update_task", "start_session", "end_session", "consolidate_memories", "supersede_memory"]:
+            for name in ["maintain_memories", "restore_memory", "task_board", "claim_task", "update_task", "start_session", "end_session", "consolidate_memories", "supersede_memory"]:
                 request("tools/call", {"name": name, "arguments": {"project": "shop"}}, refused=True)
             request("tools/call", {"name":"remember", "arguments":{
                 "project":"demo", "key":"test", "kind":"fact", "text":"Denied"}}, refused=True)
@@ -597,7 +658,7 @@ def verify(binary, base, mode):
         vault.mkdir()
         (vault / "Home.md").write_text("different vault")
         if automatic:
-            for name in ["task_board", "claim_task", "update_task", "start_session", "end_session", "consolidate_memories"]:
+            for name in ["maintain_memories", "restore_memory", "task_board", "claim_task", "update_task", "start_session", "end_session", "consolidate_memories"]:
                 call(name, project="shop", error=True)
         call("read_note", error=True, path="Home.md")
         call("recall_memories", query="Home", error=True)

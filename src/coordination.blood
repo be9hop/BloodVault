@@ -229,7 +229,7 @@ priv fn coordinate(history: str, root: str, client: str, worker: str, claim: Cla
         let old = vault.disk.watched(root, path) ?? return .error("Task unavailable")
         if old.bom || old.crlf || old.read_only { return .error("Task is no longer managed") }
         let current = entry(dir, path, old.text) ?? return .error("Unverified or externally changed task")
-        if current.done || current.superseded { return .error("Task is closed") }
+        if current.archived || current.done || current.superseded { return .error("Task is closed") }
         let w = task_work(current)
         let now = seconds()
         let action = "claim"

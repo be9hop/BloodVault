@@ -32,3 +32,11 @@ test "session hooks need an explicit vault, project and workspace" {
     assert parse(["--session-hook", "/notes", "", "/project"]) is .Wrong { .. }
     assert parse(["--session-hook", "/notes", "app", "/project", "other"]) is .Wrong { .. }
 }
+
+test "maintenance needs a vault and project and defaults to preview" {
+    assert parse(["--maintain", "/notes", "app"]) == .Maintain { folder: "/notes", project: "app", apply: false }
+    assert parse(["--maintain", "/notes", "app", "--apply"]) == .Maintain { folder: "/notes", project: "app", apply: true }
+    assert parse(["--maintain"]) is .Wrong { .. }
+    assert parse(["--maintain", "/notes", ""]) is .Wrong { .. }
+    assert parse(["--maintain", "/notes", "app", "--yes"]) is .Wrong { .. }
+}

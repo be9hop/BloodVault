@@ -1,0 +1,129 @@
+/// A bounded project sweep can run in a local scheduled process, at
+/// session end, or on demand. It never deletes vault files.
+namespace vault.agent
+
+priv const BATCH: u64 = 10
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MaintenanceQuery { project: str, apply: bool = false }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Restore { project: str, kind: str, key: str, revision: str }
+
+@derive(std.Json)
+priv struct ChangeItem {
+    action: str
+    path: str
+    status: str
+    keep: str = ""
+}
+
+@derive(std.Json)
+priv struct Sweep {
+    project: str
+    applied: bool
+    scanned: u64 = 0
+    skipped: u64 = 0
+    conflicts: u64 = 0
+    eligible: u64 = 0
+    merged: u64 = 0
+    archived: u64 = 0
+    failed: u64 = 0
+    deferred: u64 = 0
+    items: Vec<ChangeItem> = []
+}
+
+/// Age comes from the verified revision, never file timestamps. Protect
+/// ongoing work, the current handoff, checkpoints and durable knowledge.
+priv fn stale(e: Entry, now: u64) -> bool {
+    if e.archived || e.superseded || e.importance == "high" { return false }
+    let days: u64 = 0
+    if e.kind == "task" && e.done {
+        if e.work is .Some(w) && w.state != "done" { return false }
+        days = 30
+    } else if e.kind == "handoff" && e.key != "latest" && e.key != "auto-checkpoint" {
+        for task in vault.tasks.of(e.text) {
+            if !task.done { return false }
+        }
+        days = 90
+    } else { return false }
+    let ns = std.num.parse_u64(e.revision) ?? return false
+    if ns == 0 { return false }
+    let last = ns / 1000000000
+    now >= last && now - last >= days * 86400
+}
+
+/// Re-read under the writer lock. A concurrent edit, claim or receipt
+/// change invalidates the plan. The old bytes are saved in note history.
+priv fn change_archive(history: str, root: str, client: str, a: Restore, archive: bool) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    if !slug(a.project) || !slug(a.key) || (a.kind != "task" && a.kind != "handoff") || a.revision.is_empty() {
+        return .error("Expected project, task or handoff kind, key and revision")
+    }
+    try {
+        let dir = vault.approvals.location(history, root)?
+        let fd = lock_writer(dir)?
+        defer std.sys.close_quiet(move fd)
+        let path = "Agent Memory/${a.project}/${a.kind}/${a.key}.md"
+        let old = vault.disk.watched(root, path) ?? return .error("Memory unavailable")
+        if old.bom || old.crlf || old.read_only { return .error("Externally modified memory") }
+        let current = entry(dir, path, old.text) ?? return .error("Unverified memory")
+        if current.revision != a.revision || current.superseded || current.archived == archive {
+            return .error("Memory changed. Refresh project_context before retrying")
+        }
+        if archive && !stale(current, seconds()) { return .error("No longer eligible") }
+        let write = MemoryWrite { project: a.project.clone(), key: a.key.clone(), kind: a.kind.clone(),
+            importance: current.importance.clone(), text: current.text.clone(), done: current.done }
+        publish(history, root, dir, client, write, .Some(old.stamp), if archive { "archive" } else { "restore" }, current.work, "")?
+    } catch { _ => .error("Could not confirm archive change. Check activity and project_context") }
+}
+
+priv fn maintain(history: str, root: str, client: str, q: MaintenanceQuery) -> Sweep needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !slug(q.project) { fail std.sys.io(.Invalid, q.project.clone()) }
+    let dir = vault.approvals.location(history, root)?
+    let rows: Vec<Entry> = []
+    let out = Sweep { project: q.project.clone(), applied: q.apply }
+    out.skipped = collect(root, dir, ContextQuery { project: q.project.clone(), include_done: true }, mut rows)?
+    out.scanned = rows.len()
+    rows.sort_by { a,b => b.revision.cmp(a.revision) }
+    let issues = inspect(rows)
+    for issue in issues {
+        if issue.reason != "duplicate" { out.conflicts += 1; continue }
+        out.eligible += 1
+        if out.items.len() >= BATCH { out.deferred += 1; continue }
+        let pair = issue.pair
+        let base = "Agent Memory/${q.project}/${pair.kind}"
+        let item = ChangeItem { action: "merge", path: "$base/${pair.key}.md", keep: "$base/${pair.replacement_key}.md", status: "planned" }
+        if q.apply {
+            if retire(history, root, client, pair, true).is_error() { out.failed += 1; item.status = "failed" }
+            else { out.merged += 1; item.status = "merged" }
+        }
+        out.items.push(move item)
+    }
+    let now = seconds()
+    for i in 0..rows.len() {
+        let e = rows[rows.len() - 1 - i]
+        if !stale(e, now) { continue }
+        out.eligible += 1
+        if out.items.len() >= BATCH { out.deferred += 1; continue }
+        let item = ChangeItem { action: "archive", path: e.path.clone(), status: "planned" }
+        if q.apply {
+            let a = Restore { project: e.project.clone(), kind: e.kind.clone(), key: e.key.clone(), revision: e.revision.clone() }
+            if change_archive(history, root, client, a, true).is_error() { out.failed += 1; item.status = "failed" }
+            else { out.archived += 1; item.status = "archived" }
+        }
+        out.items.push(move item)
+    }
+    out
+}
+
+pub fn run_maintenance(folder: str, project: str, apply: bool, history: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let code = try {
+        let root = vault.work.tidy(std.sys.Fs.resolve(folder)?)
+        let report = maintain(history, root, "maintenance", MaintenanceQuery { project: project.clone(), apply })?
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+        if report.failed == 0 { 0u8 } else { 1u8 }
+    } catch { _ => { std.sys.Stdio.eprintln("Could not maintain this vault. Check folder, project and state storage."); 1u8 } }
+    code
+}

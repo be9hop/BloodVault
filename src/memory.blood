@@ -166,8 +166,10 @@ priv fn ranked(ix: vault.index.Index, q: Query, context: u32, limit: u64, scope:
     let quota = std.num.max(8u64, 200000 / std.num.max(1u64, ix.len()))
     for i in 0..ix.notes.len() {
         if i.to_u32() == context || !matches(ix.notes[i], q.tags) { continue }
-        if ix.notes[i].path.starts_with("Agent Memory/") && ix.notes[i].text.starts_with("---\nbloodvault_revision: ") &&
-           ix.notes[i].text[0..vault.scan.body_start(ix.notes[i].text)].contains("\nbloodvault_superseded: true\n") { continue }
+        if ix.notes[i].path.starts_with("Agent Memory/") && ix.notes[i].text.starts_with("---\nbloodvault_revision: ") {
+            let header = ix.notes[i].text[0..vault.scan.body_start(ix.notes[i].text)]
+            if header.contains("\nbloodvault_superseded: true\n") || header.contains("\nbloodvault_archived: true\n") { continue }
+        }
         let source = scope.sources.lookup(ix.notes[i].path)
         if source is .Some(s) {
             if s.done && !scope.include_done { continue }

@@ -78,3 +78,15 @@ test "literal matches still count after the semantic budget is used" {
         } else { std.r#test.fail_msg("lost exact result") }
     }
 }
+
+test "recall skips archived managed notes even with completed tasks enabled" {
+    provide { Model } {
+        let body = "---\nbloodvault_revision: 1000000000\nbloodvault_archived: true\n---\n# Past\n\nquartz"
+        let ix = vault.index.build([
+            vault.index.Note.new("Agent Memory/demo/handoff/past.md", body.clone()),
+            vault.index.Note.new("Other.md", body.clone()),
+        ], [])
+        let r = recall(ix, "quartz", "", 8, false, Scope { include_done: true })
+        assert r.items.len() == 1 && r.items[0].path == "Other.md"
+    }
+}

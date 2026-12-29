@@ -61,6 +61,10 @@ priv fn catalog(proposals: bool, automatic: bool) -> mcp.Catalog fails { mcp.Err
             r#"{"type":"object","properties":{},"additionalProperties":false}"#)?
     ]
     if automatic {
+        tools.push(tool("maintain_memories", "Preview project cleanup. Set apply=true to merge exact durable duplicates and archive completed tasks after 30 days or older handoffs after 90 days. Protects high importance from archival, latest and auto-checkpoint. At most ten changes per pass. Review conflicts with consolidate_memories.",
+            r#"{"type":"object","properties":{"project":{"type":"string","minLength":1,"maxLength":64},"apply":{"type":"boolean"}},"required":["project"],"additionalProperties":false}"#, false)?)
+        tools.push(tool("restore_memory", "Reactivate an archived task or handoff with its current revision from project_context archived_only=true. Completed tasks stay completed.",
+            r#"{"type":"object","properties":{"project":{"type":"string"},"kind":{"type":"string","enum":["task","handoff"]},"key":{"type":"string"},"revision":{"type":"string"}},"required":["project","kind","key","revision"],"additionalProperties":false}"#, false)?)
         tools.push(tool("task_board", "List verified project tasks with owner, progress, handoff, expiry in Unix seconds and your connection's worker_id. Default filter open. Mine includes offers to you. Page with offset and limit (1–20).",
             r#"{"type":"object","properties":{"project":{"type":"string","minLength":1,"maxLength":64},"filter":{"type":"string","enum":["open","available","mine","claimed","offered","waiting","done","all"]},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":20}},"required":["project"],"additionalProperties":false}"#)?)
         tools.push(tool("claim_task", "Atomically claim a task by key or omit key to resume your current task, accept an incoming handoff or take the next available task. Lease defaults to 900 seconds. Only start work after receiving an owned task. Pass revision with key to reject stale reads.",
@@ -69,14 +73,14 @@ priv fn catalog(proposals: bool, automatic: bool) -> mcp.Catalog fails { mcp.Err
             r#"{"type":"object","properties":{"project":{"type":"string","minLength":1,"maxLength":64},"key":{"type":"string","minLength":1,"maxLength":64},"revision":{"type":"string","minLength":1},"action":{"type":"string","enum":["progress","renew","complete","release","handoff"]},"note":{"type":"string","maxLength":512},"target":{"type":"string","minLength":1,"maxLength":64},"lease_seconds":{"type":"integer","minimum":30,"maximum":3600}},"required":["project","key","revision","action"],"additionalProperties":false}"#, false)?)
         tools.push(tool("start_session", "Resume a project. Supply query describing the current task to rank relevant active project memories alongside the handoff, checkpoint, open tasks, recent memories and consolidation findings. Use project_context for full text when truncated.",
             r#"{"type":"object","properties":{"project":{"type":"string","minLength":1,"maxLength":64},"query":{"type":"string","minLength":1,"maxLength":512}},"required":["project"],"additionalProperties":false}"#)?)
-        tools.push(tool("end_session", "Save the latest handoff. Use the revision of handoff/latest from start_session if present. Include progress, blockers and next steps within 4096 UTF-8 bytes including headings.",
+        tools.push(tool("end_session", "Save the latest handoff and run bounded project maintenance. Use the revision of handoff/latest from start_session if present. Include progress, blockers and next steps within 4096 UTF-8 bytes including headings.",
             r#"{"type":"object","properties":{"project":{"type":"string","minLength":1,"maxLength":64},"progress":{"type":"string"},"blockers":{"type":"string"},"next_steps":{"type":"string"},"revision":{"type":"string"}},"required":["project","progress"],"additionalProperties":false}"#, false)?)
         tools.push(tool("consolidate_memories", "Scan one project for exact duplicates and possible conflicts. Inspect both entries with project_context. Set merge_duplicates=true to redirect up to ten exact duplicates to their most important copy, newest on ties. Possible conflicts are never automatically resolved.",
             r#"{"type":"object","properties":{"project":{"type":"string","minLength":1,"maxLength":64},"merge_duplicates":{"type":"boolean"},"offset":{"type":"integer","minimum":0}},"required":["project"],"additionalProperties":false}"#, false)?)
         tools.push(tool("supersede_memory", "Retire a verified outdated record in favor of a current one. Requires both active revisions in the same project and kind. Preserves history and leaves a redirect. Never infer truth from recency alone.",
             r#"{"type":"object","properties":{"project":{"type":"string","minLength":1,"maxLength":64},"kind":{"type":"string","enum":["decision","preference","fact"]},"key":{"type":"string","minLength":1,"maxLength":64},"revision":{"type":"string"},"replacement_key":{"type":"string","minLength":1,"maxLength":64},"replacement_revision":{"type":"string"}},"required":["project","kind","key","revision","replacement_key","replacement_revision"],"additionalProperties":false}"#, false)?)
-        tools.push(tool("project_context", "List active agent memories, handoffs and open tasks, newest first. Filter by project, kind or key. Omit project to discover recent work. Page with offset and limit (1–20).",
-            r#"{"type":"object","properties":{"project":{"type":"string"},"kind":{"type":"string"},"key":{"type":"string"},"include_done":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":20}},"additionalProperties":false}"#)?)
+        tools.push(tool("project_context", "List active agent memories, handoffs and open tasks, newest first. Filter by project, kind or key. Omit project to discover recent work. Set archived_only=true to list archived records instead. Page with offset and limit (1–20).",
+            r#"{"type":"object","properties":{"project":{"type":"string"},"kind":{"type":"string"},"key":{"type":"string"},"include_done":{"type":"boolean"},"archived_only":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":20}},"additionalProperties":false}"#)?)
         tools.push(tool("remember", "Save a fact, preference, decision, task or handoff immediately. Use stable lowercase project and key slugs. Optional importance is low, normal or high. It persists across edits. To revise, supply the current revision from project_context. Create tasks with one line. Use claim_task and update_task to work on them. Identical retries are safe. A duplicate returns the existing path and revision. Use the key from that path.",
             r#"{"type":"object","properties":{"project":{"type":"string"},"kind":{"type":"string","enum":["decision","preference","fact","task","handoff"]},"key":{"type":"string"},"text":{"type":"string","maxLength":4096},"revision":{"type":"string"},"done":{"type":"boolean"},"importance":{"type":"string","enum":["low","normal","high"]}},"required":["project","kind","key","text"],"additionalProperties":false}"#, false)?)
     }
@@ -163,9 +167,18 @@ priv fn lookup(ix: vault.index.Index, call: mcp.Tool.Call) -> mcp.Tool.Result {
 
 /// Re-read between requests so external edits are visible even without a GUI.
 /// Stop serving a path if the original directory has been replaced.
-priv fn handle(root: str, identity: std.sys.FileId, history: str, client: str, automatic: bool, worker: str, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, vault.memory.Model } {
+priv fn handle(root: str, identity: std.sys.FileId, history: str, client: str, automatic: bool, worker: str, mut ix: vault.index.Index, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, vault.memory.Model } {
     let info = std.sys.Fs.stat(root) catch { _ => return .error("Vault unavailable") }
     if info.kind != .Dir || info.file_id() != .Some(identity) { return .error("Vault folder changed. Restart the server") }
+    if automatic && call.name == "maintain_memories" {
+        let args = call.decode<MaintenanceQuery>() catch { _ => return .error("Expected project and optional apply") }
+        let report = maintain(history, root, client, args) catch { _ => return .error("Check project, vault and state storage") }
+        return mcp.Tool.Result.text(std.json.encode(report))
+    }
+    if automatic && call.name == "restore_memory" {
+        let args = call.decode<Restore>() catch { _ => return .error("Expected project, kind, key and archived revision") }
+        return change_archive(history, root, client, args, false)
+    }
     if automatic && call.name == "task_board" {
         let args = call.decode<BoardQuery>() catch { _ => return .error("Expected project and optional filter, limit or offset") }
         return board(history, root, worker, args)
@@ -213,34 +226,34 @@ priv fn handle(root: str, identity: std.sys.FileId, history: str, client: str, a
         let args = call.decode<ContextQuery>() catch { _ => return .error("Invalid context filters") }
         return context(history, root, args)
     }
-    let got = vault.disk.load(root) catch { _ => return .error("Could not read this vault") }
+    let _ = vault.disk.refresh(root, mut ix) catch { _ => return .error("Could not read this vault") }
     if call.name == "recall_memories" {
         let args = call.decode<Recall>() catch { _ => return .error("Invalid recall arguments") }
         if (args.project_only || !args.project.is_empty()) && !slug(args.project) { return .error("Use a valid project for scoped recall") }
         if !valid_query(args.query) || args.limit < 1 || args.limit > 12 {
             return .error("Use up to 512 bytes of query text and a limit from 1 to 12")
         }
-        if !args.context_path.is_empty() && exact(got.index, args.context_path).is_none() { return .error("Context note not found") }
+        if !args.context_path.is_empty() && exact(ix, args.context_path).is_none() { return .error("Context note not found") }
         let scope = vault.memory.Scope { project: args.project.clone(), project_only: args.project_only,
             include_done: args.include_done, now_ns: std.sys.Clock.wall().ns }
         if !history.is_empty() {
             let dir = vault.approvals.location(history, root) catch { _ => return .error("Memory state unavailable") }
-            for note in got.index.notes {
-                if entry(dir, note.path, note.text) is .Some(e) && !e.superseded {
+            for note in ix.notes {
+                if entry(dir, note.path, note.text) is .Some(e) && !e.superseded && !e.archived {
                     scope.sources.insert(note.path.clone(), source_info(e))
                 }
             }
         }
-        return mcp.Tool.Result.text(std.json.encode(vault.memory.recall(got.index, args.query, args.context_path, args.limit, true, scope)))
+        return mcp.Tool.Result.text(std.json.encode(vault.memory.recall(ix, args.query, args.context_path, args.limit, true, scope)))
     }
     if !history.is_empty() && call.name == "propose_change" {
         let args = call.decode<Change>() catch { _ => return .error("Expected action, path, text and optional before") }
-        match vault.approvals.submit(history, root, got.index, client, args.action, args.path, args.before, args.text) {
+        match vault.approvals.submit(history, root, ix, client, args.action, args.path, args.before, args.text) {
             .Ok(id) => return mcp.Tool.Result.text(std.json.encode(Status { id: move id, status: "pending" }))
             .Err(why) => return .error(why)
         }
     }
-    lookup(got.index, call)
+    lookup(ix, call)
 }
 
 pub fn serve(folder: str, version: str, history: str, automatic: bool = false) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, vault.memory.Model } {
@@ -262,12 +275,13 @@ pub fn serve(folder: str, version: str, history: str, automatic: bool = false) -
             config.instructions = .Some(GUIDANCE)
         }
         let session = mcp.Session.new(move config, catalog(!history.is_empty(), automatic)?)?
+        let ix = vault.index.build([], [])
         let runner = mcp.stdio.Runner.new()
         while runner.next(mut session)? is .Some(event) {
             match move event {
                 .Initialized { version: _, client } => source = client.name.clone()
                 .CallTool(call) => {
-                    let out = handle(root, identity, history, source, automatic, worker, call)
+                    let out = handle(root, identity, history, source, automatic, worker, mut ix, call)
                     let _ = session.reply_tool(call.id, move out)
                 }
                 _ => ()
