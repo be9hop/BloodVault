@@ -25,6 +25,7 @@ priv struct BoardQuery {
 
 @derive(std.Json)
 priv struct Board {
+    sync: Option<SyncStatus> = .None
     worker_id: str
     items: Vec<Entry> = []
     total: u64 = 0
@@ -99,16 +100,21 @@ priv fn defer_duplicates(mut rows: Vec<Entry>) {
 
 priv fn board(history: str, root: str, worker: str, q: BoardQuery) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
     if !slug(q.project) || q.limit == 0 || q.limit > 20 { return .error("Use one project and limit 1 to 20") }
-    match q.filter {
-        "available" | "mine" | "open" | "claimed" | "offered" | "waiting" | "done" | "all" => ()
-        _ => return .error("Invalid task filter")
-    }
     let dir = vault.approvals.location(history, root) catch { _ => return .error("Memory state unavailable") }
     let rows: Vec<Entry> = []
     let out = Board { worker_id: worker.clone() }
     out.skipped = collect(root, dir, ContextQuery { project: q.project.clone(), kind: "task", include_done: true }, mut rows) catch {
         _ => return .error("Could not load tasks")
     }
+    render_board(move rows, move out, q)
+}
+
+priv fn render_board(move rows: Vec<Entry>, move out: Board, q: BoardQuery) -> mcp.Tool.Result {
+    match q.filter {
+        "available" | "mine" | "open" | "claimed" | "offered" | "waiting" | "done" | "all" => ()
+        _ => return .error("Invalid task filter")
+    }
+    let worker = out.worker_id.clone()
     defer_duplicates(mut rows)
     rows.sort_by { a,b => task_order(a, b, worker) }
     for row in rows {
@@ -116,7 +122,7 @@ priv fn board(history: str, root: str, worker: str, q: BoardQuery) -> mcp.Tool.R
         let show = match q.filter {
             "all" => true
             "open" => !row.done
-            "mine" => w.owner == worker || w.target == worker
+            "mine" => !worker.is_empty() && (w.owner == worker || w.target == worker)
             _ => w.state == q.filter
         }
         if !show { continue }

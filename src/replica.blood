@@ -1,0 +1,121 @@
+/// A replica is a read-only project snapshot. It is never a writable vault
+/// and carries no local receipts, approvals, history, or worker identity.
+namespace vault.agent
+
+@derive(std.Json)
+priv struct Export { source: str, items: Vec<Entry>, retired: Vec<str> }
+
+pub fn sync_export(folder: str, project: str, history: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    try {
+        if !slug(project) { return 1 }
+        let root = vault.work.tidy(std.sys.Fs.resolve(folder)?)
+        let dir = vault.approvals.location(history, root)?
+        let fd = vault.approvals.lock_writer(root, dir)?
+        defer std.sys.close_quiet(move fd)
+        let rows: Vec<Entry> = []
+        let q = ContextQuery { project: project.clone() }
+        if collect(root, dir, q, mut rows, false, true)? != 0 {
+            std.sys.Stdio.eprintln("Sync blocked. Inspect skipped records with memory_health")
+            return 1
+        }
+        // A verified redirect proves an intentional retirement. A missing
+        // path by itself must never authorize deletion from the replica.
+        let items: Vec<Entry> = []
+        let retired: Vec<str> = []
+        for row in move rows {
+            if row.superseded { retired.push(row.path.clone()) }
+            else { items.push(move row) }
+        }
+        items.sort_by { a,b => a.path.cmp(b.path) }
+        let payload = std.json.encode(Export { source: dir, items: move items, retired: move retired })
+        if payload.len() > 16000000 { return 1 }
+        std.sys.Stdio.write_out(payload)?
+        0u8
+    } catch { _ => 1u8 }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SyncStatus {
+    project: str
+    state: str
+    reason: str = ""
+    revision: str
+    published_at: u64
+    checked_at: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Replica { sync: SyncStatus, items: Vec<Entry> }
+
+/// The companion authenticates the encrypted feed and atomically replaces
+/// this file. Use just one generation throughout the request.
+priv fn replica_call(root: str, project: str, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, vault.memory.Model } {
+    let data = std.sys.Fs.read_regular_bounded("$root/snapshot.json", 16777216) catch { _ => return .error("Replica unavailable") }
+    if !std.bytes.is_valid_utf8(data.view_of()) { return .error("Invalid snapshot") }
+    let r: Replica = std.json.decode(std.text.from_utf8_lossy(data.view_of())) catch { _ => return .error("Invalid snapshot") }
+    if r.sync.project != project { return .error("Project mismatch") }
+    if call.name == "sync_status" {
+        if call.arguments_raw != "{}" { return .error("No arguments expected") }
+        return mcp.Tool.Result.text(std.json.encode(r.sync))
+    }
+    let active: Vec<Entry> = []
+    let archived: Vec<Entry> = []
+    for e in move r.items {
+        if e.project != project || !slug(e.key) || !category(e.kind) || e.superseded ||
+            e.path != "Agent Memory/$project/${e.kind}/${e.key}.md" || vault.safety.sensitive(std.json.encode(e)) {
+            return .error("Invalid project record")
+        }
+        if e.archived { archived.push(move e) } else { active.push(move e) }
+    }
+    if call.name == "memory_health" {
+        let q = call.decode<HealthQuery>() catch { _ => return .error("Expected project") }
+        if q.project != project { return .error("Project mismatch") }
+        return mcp.Tool.Result.text(std.json.encode(Integrity { project: project.clone(), active: active.len(), archived: archived.len(), skipped: 0 }))
+    }
+    if call.name == "project_context" {
+        let q = call.decode<ContextQuery>() catch { _ => return .error("Invalid context filters") }
+        if (!q.project.is_empty() && q.project != project) || q.limit == 0 || q.limit > 20 ||
+            (!q.kind.is_empty() && !category(q.kind)) || (!q.key.is_empty() && !slug(q.key)) { return .error("Invalid filters") }
+        let rows = if q.archived_only { move archived } else { move active }
+        let found: Vec<Entry> = []
+        for e in move rows {
+            if !q.key.is_empty() && q.key != e.key || !q.kind.is_empty() && q.kind != e.kind { continue }
+            if !e.done || q.include_done || q.archived_only { found.push(move e) }
+        }
+        return render_context(move found, Context {}, q)
+    }
+    if call.name == "task_board" {
+        let q = call.decode<BoardQuery>() catch { _ => return .error("Expected project and filters") }
+        if q.project != project || q.limit == 0 || q.limit > 20 { return .error("Invalid filters") }
+        let tasks: Vec<Entry> = []
+        for e in move active { if e.kind == "task" { tasks.push(move e) } }
+        return render_board(move tasks, Board { worker_id: "", sync: .Some(r.sync) }, q)
+    }
+    if call.name == "start_session" {
+        let q = call.decode<Start>() catch { _ => return .error("Expected project and optional query") }
+        if q.project != project || (!q.query.is_empty() && !valid_query(q.query)) { return .error("Invalid project or query") }
+        let rows: Vec<Entry> = []
+        for e in move active { if !e.done { rows.push(move e) } }
+        let brief = render_brief(move rows, Brief { project: project.clone(), sync: .Some(r.sync) }, q.query)
+        return mcp.Tool.Result.text(std.json.encode(brief))
+    }
+    let notes: Vec<vault.index.Note> = []
+    let scope = vault.memory.Scope { project: project.clone(), project_only: true, now_ns: std.sys.Clock.wall().ns }
+    for e in active {
+        let write = MemoryWrite { project: project.clone(), key: e.key.clone(), kind: e.kind.clone(), text: e.text.clone(),
+            done: e.done, importance: e.importance.clone() }
+        notes.push(vault.index.Note.new(e.path, document(write, e.revision, e.work)))
+        scope.sources.insert(e.path.clone(), source_info(e))
+    }
+    let ix = vault.index.build(move notes, [])
+    if call.name == "recall_memories" {
+        let q = call.decode<Recall>() catch { _ => return .error("Invalid recall arguments") }
+        if (!q.project.is_empty() && q.project != project) || !valid_query(q.query) || q.limit < 1 || q.limit > 12 ||
+            (!q.context_path.is_empty() && exact(ix, q.context_path).is_none()) { return .error("Invalid recall arguments") }
+        scope.include_done = q.include_done
+        return mcp.Tool.Result.text(std.json.encode(vault.memory.recall(ix, q.query, q.context_path, q.limit, true, scope)))
+    }
+    lookup(ix, call)
+}

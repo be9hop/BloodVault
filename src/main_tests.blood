@@ -56,3 +56,13 @@ test "project MCP access requires a portable project and an explicit vault" {
     assert parse(["--mcp-project", "/notes", "../shop"]) is .Wrong { .. }
     assert parse(["--mcp-project", "/notes", "shop", "--admin"]) is .Wrong { .. }
 }
+
+test "sync entry points require exactly one folder and project" {
+    assert parse(["--sync-export", "/notes", "shop"]) == .Export { folder: "/notes", project: "shop" }
+    assert parse(["--mcp-replica", "/cache", "shop"]) == .Replica { folder: "/cache", project: "shop" }
+    for name in ["--sync-export", "--mcp-replica"] {
+        assert parse([name.clone(), " ", "shop"]) is .Wrong { .. }
+        assert parse([name.clone(), "/cache", "../other"]) is .Wrong { .. }
+        assert parse([name.clone(), "/cache", "shop", "--write"]) is .Wrong { .. }
+    }
+}

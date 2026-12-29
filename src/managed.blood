@@ -129,7 +129,7 @@ priv fn entry(dir: str, path: str, body: str, backup_check: bool = false) -> Opt
 }
 
 /// Session startup only visits the selected projects and categories.
-priv fn collect(root: str, dir: str, q: ContextQuery, mut found: Vec<Entry>, backup_check: bool = false) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+priv fn collect(root: str, dir: str, q: ContextQuery, mut found: Vec<Entry>, backup_check: bool = false, all_states: bool = false) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let base = "$root/Agent Memory"
     if !std.sys.Fs.exists(base)? { return 0 }
     if std.sys.Fs.stat(base)?.kind != .Dir { fail std.sys.io(.Invalid, base) }
@@ -144,7 +144,7 @@ priv fn collect(root: str, dir: str, q: ContextQuery, mut found: Vec<Entry>, bac
                 let path = "$folder/${f.name}"
                 let data = std.sys.Fs.read_regular_bounded("$root/$path", 8192) catch { _ => { skipped += 1; continue } }
                 if std.bytes.is_valid_utf8(data.view_of()) && entry(dir, path, std.text.from_utf8_lossy(data.view_of()), backup_check) is .Some(item) {
-                    if !item.superseded && item.archived == q.archived_only && (q.archived_only || q.include_done || !item.done) { found.push(item.clone()) }
+                    if all_states || (!item.superseded && item.archived == q.archived_only && (q.archived_only || q.include_done || !item.done)) { found.push(item.clone()) }
                 } else { skipped += 1 }
             }
         }
@@ -161,6 +161,10 @@ priv fn context(history: str, root: str, q: ContextQuery) -> mcp.Tool.Result nee
     let result = Context {}
     let found: Vec<Entry> = []
     result.skipped = collect(root, dir, q, mut found) catch { _ => return .error("Could not read project memories") }
+    render_context(move found, move result, q)
+}
+
+priv fn render_context(move found: Vec<Entry>, move result: Context, q: ContextQuery) -> mcp.Tool.Result {
     found.sort_by { a, b => b.revision.cmp(a.revision) }
     result.total = found.len()
     if q.offset < found.len() {

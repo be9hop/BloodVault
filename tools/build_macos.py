@@ -37,6 +37,8 @@ def main():
         iconset.mkdir()
         run("xcrun", "swift", "tools/mac_icon.swift", iconset)
         run("iconutil", "-c", "icns", "-o", resources / "BloodVault.icns", iconset)
+        for companion in ("sync.py", "sync-requirements.txt"):
+            shutil.copyfile(ROOT / "tools" / companion, resources / companion)
         shutil.copyfile(ROOT / "LICENSE", resources / "LICENSE")
         shutil.copyfile(ROOT / "vendor/quickjs/LICENSE", resources / "QuickJS-LICENSE")
         info = dict(

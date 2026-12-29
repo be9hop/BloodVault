@@ -55,6 +55,8 @@ def main():
     bad = [n for n in imports(OUT) if n.lower().startswith(("vcruntime", "msvcp"))]
     if bad:
         sys.exit(f"{OUT.name} still needs {', '.join(bad)}")
+    for companion in ("sync.py", "sync-requirements.txt"):
+        shutil.copyfile(ROOT / "tools" / companion, OUT.parent / companion)
     print(f"{OUT}  {OUT.stat().st_size} bytes, no Visual C++ runtime needed")
 
 

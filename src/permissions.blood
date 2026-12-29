@@ -2,9 +2,10 @@ namespace vault.agent
 
 /// Set only by the launching process. Use the same allowlist for tool
 /// discovery and dispatch, including clients calling unadvertised tools.
-priv struct Access { project: str = "", read_only: bool = false }
+priv struct Access { project: str = "", read_only: bool = false, replica: bool = false }
 
 priv fn allowed(access: Access, name: str) -> bool {
+    if name == "sync_status" { return access.replica }
     if access.project.is_empty() { return true }
     match name {
         "search_notes" | "read_note" | "get_backlinks" | "get_tasks" | "recall_memories" |

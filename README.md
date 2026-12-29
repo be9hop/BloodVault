@@ -196,6 +196,12 @@ Before connecting agents, [set up and test a backup](docs/backup.md). The Mac he
 
 In agent mode, call `backup_status` with `{}` to check the latest verification and push times. Session completion can signal the local backup job. Restoring data and configuring remote access stay outside MCP.
 
+## Mac to Windows project sync
+
+[Set up one-way project sync](docs/sync.md) to let Windows agents consult a read-only copy of a project. The Mac publishes signed, encrypted snapshots to a separate Git branch. Readers refresh automatically and retain the last verified copy offline. Check `sync_status` before relying on a task or handoff. Claims and edits stay on the Mac.
+
+Sync is optional and separate from disaster recovery. It requires Git, Python and the bundled sync dependencies. No account, scheduler or agent connection is configured by the installer.
+
 ## Local memory search
 
 Press `Cmd+Shift+M` on Mac or choose **Search memories by meaning** from the command palette. Type a question, optionally including a tag such as `#work`, and press Enter. Use the arrow keys and Enter to open a source at the cited line. `Cmd+Enter` opens it in a new tab. A search with no matches never creates a note. Normal `Cmd+O` search is unchanged.
@@ -471,7 +477,7 @@ What the numbers mean:
 
 Every path goes through one function that refuses `..`, absolute paths, drive letters, alternate streams and device names. A `[[../../secret]]` link does nothing. Junctions and symbolic links are not followed. `node_modules` and every folder whose name starts with a dot, such as `.git` and `.obsidian`, are skipped.
 
-Only `http` and `https` links open, in your browser. `javascript:`, `file:` and program paths are refused. The editor and MCP server operate locally. The optional backup helper uses Git and the GitHub CLI when configured for a GitHub destination. BloodVault stores session and theme settings in the user configuration folder and version snapshots in the user state folder. The settings in `.obsidian` are read and never written, and which plugins you turned on is kept in `%APPDATA%\BloodVault` too.
+Only `http` and `https` links open, in your browser. `javascript:`, `file:` and program paths are refused. The editor and MCP server operate locally. The optional backup and sync helpers use Git for configured remotes. Publishers check GitHub repository privacy through the GitHub CLI. BloodVault stores session and theme settings in the user configuration folder and version snapshots in the user state folder. The settings in `.obsidian` are read and never written, and which plugins you turned on is kept in `%APPDATA%\BloodVault` too.
 
 ## Limits
 

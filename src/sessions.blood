@@ -16,6 +16,7 @@ priv struct Finish {
 
 @derive(std.Json)
 priv struct Brief {
+    sync: Option<SyncStatus> = .None
     project: str
     worker_id: str = ""
     handoff: Option<Entry> = .None
@@ -59,6 +60,12 @@ priv fn briefing(history: str, root: str, project: str, query: str = "", worker:
     let rows: Vec<Entry> = []
     let out = Brief { project: project.clone(), worker_id: worker.clone() }
     out.skipped = collect(root, dir, ContextQuery { project: project.clone() }, mut rows)?
+    render_brief(move rows, move out, query)
+}
+
+priv fn render_brief(move rows: Vec<Entry>, move out: Brief, query: str) -> Brief needs { std.sys.Clock, vault.memory.Model } {
+    let project = out.project.clone()
+    let worker = out.worker_id.clone()
     rows.sort_by { a,b => b.revision.cmp(a.revision) }
     let issues = inspect(rows)
     out.finding_count = issues.len()
