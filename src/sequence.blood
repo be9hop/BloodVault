@@ -1,0 +1,102 @@
+/// A bounded subset of Mermaid sequence diagrams. Unsupported constructs
+/// leave the complete fence visible, so no branch of a conversation disappears.
+namespace vault.flow
+
+priv struct Participant { id: str, label: str }
+priv struct Message {
+    from: u64
+    to: u64
+    text: str
+    style: Style
+    head: bool
+}
+
+priv fn participant(mut people: Vec<Participant>, id: str, label: str) -> Option<u64> {
+    if id.is_empty() || id.len() > 80 || label.len() > 140 { return .None }
+    for i in 0..id.len() {
+        if !is_word(id.byte(i)) && !(i > 0 && id.byte(i) == '-') { return .None }
+    }
+    for i in 0..people.len() {
+        if people[i].id == id {
+            if !label.is_empty() { people[i].label = label.clone() }
+            return .Some(i)
+        }
+    }
+    if people.len() >= 12 { return .None }
+    people.push(Participant { id: id.clone(), label: if label.is_empty() { id.clone() } else { label.clone() } })
+    .Some(people.len() - 1)
+}
+
+priv fn sequence(lines: Vec<str>) -> Option<Drawing> needs { vault.page.Metrics } {
+    let people: Vec<Participant> = []
+    let messages: Vec<Message> = []
+    let numbered = false
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if line == "autonumber" && messages.is_empty() { numbered = true; continue }
+        if line.starts_with("participant ") {
+            let body: str = line[12..line.len()].trim().clone()
+            let sep = body.find(" as ") ?? body.len()
+            let label: str = if sep < body.len() { body[sep + 4..body.len()].trim().clone() } else { "" }
+            let _ = participant(mut people, body[0..sep].trim(), label)?
+            continue
+        }
+        let colon = line.find(":") ?? return .None
+        let route: str = line[0..colon].trim().clone()
+        let text: str = line[colon + 1..line.len()].trim().clone()
+        if text.is_empty() || text.len() > 240 || messages.len() >= 60 { return .None }
+        let arrow_at = route.find(">") ?? return .None
+        if arrow_at == 0 || at(route, arrow_at - 1) != '-' { return .None }
+        let dashed = arrow_at > 1 && at(route, arrow_at - 2) == '-'
+        let head = at(route, arrow_at + 1) == '>'
+        let end = if dashed { arrow_at - 2 } else { arrow_at - 1 }
+        let start = if head { arrow_at + 2 } else { arrow_at + 1 }
+        let from = participant(mut people, route[0..end].trim(), "")?
+        let to = participant(mut people, route[start..route.len()].trim(), "")?
+        let n = messages.len() + 1
+        messages.push(Message { from, to, text: if numbered { "$n. $text" } else { text.clone() },
+            style: if dashed { .Dotted } else { .Solid }, head })
+    }
+    if messages.is_empty() { return .None }
+    // Leave room for the widest label and for return loops on the last lifeline.
+    let step: f32 = 128.0
+    let height: f32 = 48.0
+    for p in people { step = std.num.max(step, vault.page.Metrics.width(p.label, vault.page.BODY, PT) + 44.0) }
+    for m in messages {
+        step = std.num.max(step, vault.page.Metrics.width(m.text, vault.page.BODY, PT) + 32.0)
+        height += if m.from == m.to { 66.0 } else { 48.0 }
+    }
+    let d = Drawing { w: step * people.len().to_f32(), h: height }
+    for i in 0..people.len() {
+        let cx = (i.to_f32() + 0.5) * step
+        let tw = vault.page.Metrics.width(people[i].label, vault.page.BODY, PT)
+        let w = std.num.max(tw + 28.0, 84.0)
+        outline(mut d, .Round, cx - w / 2.0, 2.0, w, 34.0)
+        d.words.push(Word { x: cx - tw / 2.0, y: 10.0, w: tw, text: people[i].label.clone(), ink: .Text })
+        segment(mut d, cx, 36.0, cx, height - 4.0, .Dotted)
+    }
+    let y: f32 = 36.0
+    for m in messages {
+        let x0 = (m.from.to_f32() + 0.5) * step
+        let x1 = (m.to.to_f32() + 0.5) * step
+        let tw = vault.page.Metrics.width(m.text, vault.page.BODY, PT)
+        let cx = (x0 + x1) / 2.0
+        d.rects.push(Rect { x: cx - tw / 2.0 - 4.0, y: y + 8.0, w: tw + 8.0, h: 21.0, radius: 0.0, ink: .Back })
+        d.words.push(Word { x: cx - tw / 2.0, y: y + 9.0, w: tw, text: m.text.clone(), ink: .Text })
+        y += 36.0
+        let xs: Vec<f32> = [x0]
+        let ys: Vec<f32> = [y]
+        if m.from == m.to {
+            xs.push(x0 + 38.0)
+            ys.push(y)
+            y += 18.0
+            xs.push(x0 + 38.0)
+            ys.push(y)
+        }
+        xs.push(x1)
+        ys.push(y)
+        wire(mut d, mut xs, mut ys, m.style, m.head, false)
+        y += 12.0
+    }
+    .Some(move d)
+}

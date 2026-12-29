@@ -162,7 +162,7 @@ pub fn folders(root: str, rel: str) -> Vec<str> needs { std.sys.Fs } {
 /// Larger pictures are not shown.
 pub const MAX_PICTURE_BYTES: u64 = 32 * 1024 * 1024
 
-/// Only cached pictures need metadata checks on focus.
+/// Only cached pictures need metadata checks during a refresh.
 pub fn picture_stamp(root: str, rel: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
     (try { std.sys.Fs.stat(locate(root, rel)?)? }).ok()
 }

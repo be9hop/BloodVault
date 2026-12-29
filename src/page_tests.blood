@@ -81,8 +81,8 @@ test "a box with nothing written after it is still a box" {
     assert found.len() == 2 && found[0] == 2 && found[1] == 9
 }
 
-test "a mermaid flowchart is drawn and other diagrams stay as code" {
-    let p = lay("```mermaid\ngraph TD\n  A[Start] --> B[End]\n```\n\n```mermaid\nsequenceDiagram\n  A->>B: hi\n```\n", 700.0)
+test "a mermaid flowchart is drawn and unsupported diagrams stay as code" {
+    let p = lay("```mermaid\ngraph TD\n  A[Start] --> B[End]\n```\n\n```mermaid\nclassDiagram\n  A <|-- B\n```\n", 700.0)
     assert p.drawings.len() == 1 && p.drawings[0].words.len() == 2
     let charts: u64 = 0
     let code: u64 = 0
@@ -210,4 +210,19 @@ test "pie and bar charts are drawn" {
     assert pie.drawings.len() == 1 && pie.drawings[0].tris.len() > 100 && pie.drawings[0].rects.len() == 2
     let bars = lay("```mermaid\nxychart-beta\n  x-axis [a, b, c]\n  bar [1, 2, 3]\n  line [3, 2, 1]\n```\n", 600.0)
     assert bars.drawings.len() == 1 && bars.drawings[0].rects.len() == 6
+}
+
+test "set notation, logic and operators work inline and in display math" {
+    assert vault.math.inline("x\\in\\mathbb{R}\\setminus\\mathbb{Q}") == .Some("x ∈ ℝ ∖ ℚ")
+    assert vault.math.inline("A\\supseteq B\\implies B\\subseteq A") == .Some("A ⊇ B ⇒ B ⊆ A")
+    assert vault.math.inline("\\mathbb{unknown}").is_none()
+    let p = lay("$$$$\n\\bigcup_{i=1}^n A_i \\subseteq \\mathbb{C}, \\iint f, \\coth x\n$$$$\n", 650.0)
+    assert p.drawings.len() == 1
+}
+
+test "sequence diagrams render in Markdown and unsupported control flow stays as code" {
+    let p = lay("```mermaid\nsequenceDiagram\nA->>B: hello\nB-->>A: bye\n```\n", 420.0)
+    assert p.drawings.len() == 1 && p.drawings[0].tris.len() == 2
+    let unsupported = lay("```mermaid\nsequenceDiagram\nloop daily\nA->>B: hi\nend\n```\n", 420.0)
+    assert unsupported.drawings.is_empty() && unsupported.text.contains("loop daily")
 }

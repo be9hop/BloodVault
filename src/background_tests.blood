@@ -1,0 +1,30 @@
+namespace vault.work
+
+test "background picture decoding keeps source dimensions and downsamples large uploads" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let img = image.Image { w: 1800, h: 2, pixels: Vec.filled(1800 * 2 * 4, 255u8) }
+        let bytes = image.png_encode(img)?
+        std.sys.Fs.write("$root/large.png", bytes)?
+        let p = decode(root, "large.png")
+        assert p.w == 1800 && p.h == 2 && p.k == 2 && p.error.is_empty()
+        assert p.bytes.len() == 900 * 4 && p.bytes[0] == 255
+        assert !decode(root, "missing.png").error.is_empty()
+    }
+}
+
+test "a dropped picture cache discards pending images and late decode failures" {
+    provide { std.sys.Host, ui.WindowHost, vault.plugins.Js } {
+        let s = vault.app.State.new()
+        s.root = "notes"
+        let q = Queue { pictures: ["old.png"] }
+        let req = Request { root: "notes", op: .Picture("old.png"), rev: s.pic_epoch }
+        s.drop_pictures()
+        q.check_epoch(s)
+        assert q.pictures.is_empty()
+        accept(mut s, 0, mut q, req, .Image(Pixels { stamp: .None, error: "old error" }))
+        assert s.note.is_empty()
+    }
+}

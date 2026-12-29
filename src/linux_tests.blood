@@ -1,0 +1,37 @@
+namespace vault.work
+
+priv layer DesktopTools(cancel: bool): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "/usr/bin/zenity" {
+            assert cmd.args.contains("--directory")
+            if cancel { return std.sys.Output { status: .Code(1), stdout: "", stderr: "" } }
+            fail std.sys.io(.NotFound, cmd.program)
+        }
+        if cmd.program == "/usr/bin/kdialog" {
+            assert !cancel && cmd.args == ["--getexistingdirectory"]
+            return std.sys.Output { status: .Code(0), stdout: "/tmp/My notes \n", stderr: "" }
+        }
+        if cmd.program == "/usr/bin/xdg-open" {
+            assert cmd.args == ["https://example.org/a?x=1&y=2"]
+            return std.sys.Output { status: .Code(3), stdout: "", stderr: "" }
+        }
+        assert cmd.program == "/usr/bin/gio" && cmd.args == ["open", "https://example.org/a?x=1&y=2"]
+        std.sys.Output { status: .Code(0), stdout: "", stderr: "" }
+    }
+    ..
+}
+
+test "Linux desktop helpers preserve spaces, cancellation and URL argument boundaries" {
+    provide { std.sys.Process.Test } {
+        let s = vault.app.State.new()
+        provide { DesktopTools(true) } { linux_picker(mut s) }
+        assert s.jobs.is_empty()
+        provide { DesktopTools(false) } {
+            linux_picker(mut s)
+            assert s.jobs.len() == 1 && s.jobs[0] is .Load("/tmp/My notes ")
+            assert linux_browser("https://example.org/a?x=1&y=2")
+            assert !linux_browser("file:///etc/passwd")
+            assert !linux_browser("--help")
+        }
+    }
+}

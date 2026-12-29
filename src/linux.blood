@@ -1,0 +1,35 @@
+/// Use installed desktop helpers with separate arguments and no shell.
+namespace vault.work
+
+priv fn launch(program: str, move args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    .Some(std.sys.Process.run_status(cmd) catch { _ => return .None })
+}
+
+priv fn linux_picker(mut s: vault.app.State) needs { std.sys.Process } {
+    for program in ["/usr/bin/zenity", "/usr/bin/kdialog"] {
+        let args: Vec<str> = if program.ends_with("zenity") {
+            ["--file-selection", "--directory", "--title=Open a folder of notes"]
+        } else { ["--getexistingdirectory"] }
+        if launch(program, move args) is .Some(result) {
+            if result.status is .Code(1) { return }
+            if !(result.status is .Code(0)) { continue }
+            // Only strip the line terminator. Spaces can be part of a directory name.
+            let path = result.stdout
+            let end = if path.ends_with("\n") { path.len() - 1 } else { path.len() }
+            if end > 0 && path.starts_with("/") {
+                s.jobs.push(.Load(path[0..end].clone()))
+                return
+            }
+        }
+    }
+    s.say("Could not open the folder picker. Install Zenity or KDialog, or pass a folder on the command line", true)
+}
+
+priv fn linux_browser(url: str) -> bool needs { std.sys.Process } {
+    if !vault.path.is_web_url(url) { return false }
+    if launch("/usr/bin/xdg-open", [url.clone()]) is .Some(result) && result.status is .Code(0) { return true }
+    if launch("/usr/bin/gio", ["open", url.clone()]) is .Some(result) && result.status is .Code(0) { return true }
+    false
+}

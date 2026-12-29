@@ -284,7 +284,10 @@ priv fn first_word(s: str) -> str {
 /// The flowchart in `src`, or `.None` when it is another kind of diagram or uses something this
 /// does not draw, such as subgraphs.
 pub fn parse(src: str) -> Option<Graph> {
-    let lines = statements(src)
+    parse_flow(statements(src))
+}
+
+priv fn parse_flow(lines: Vec<str>) -> Option<Graph> {
     if lines.is_empty() { return .None }
     let head = first_word(lines[0])
     if head != "graph" && head != "flowchart" { return .None }
@@ -836,10 +839,11 @@ priv fn fit(mut d: Drawing, width: f32) {
     }
 }
 
-/// The drawing of the flowchart in `src`, no wider than `width`, or `.None` to show the code.
+/// The drawing of the diagram in `src`, no wider than `width`, or `.None` to show the code.
 pub fn draw(src: str, width: f32) -> Option<Drawing> needs { vault.page.Metrics } {
-    let g = parse(src)?
-    let d = lay(g)
+    let lines = statements(src)
+    let d = if !lines.is_empty() && lines[0] == "sequenceDiagram" { sequence(lines)? }
+        else { lay(parse_flow(lines)?) }
     if d.strokes.len() > MAX_STROKES { return .None }
     fit(mut d, width)
     .Some(d)

@@ -349,6 +349,8 @@ pub struct State {
     /// Picture files of the vault.
     pub files: Vec<str> = []
     pub pictures: Vec<Picture> = []
+    /// Invalidates work requested before the cache was cleared.
+    pub pic_epoch: u64 = 0
     /// Grows whenever a picture is ready or thrown away.
     pub pic_rev: u64 = 0
     /// Window images nothing points at any more.
@@ -654,7 +656,12 @@ pub fn State.loaded(mut s: State, root: str, move got: vault.disk.Loaded) {
     // Read pictures again: the files may have changed.
     s.drop_pictures()
     s.say(if s.skipped > 0 { "${s.skipped} files could not be read" } else { "" }, true)
-    if same { return }
+    if same {
+        if s.palette.is_some() && !s.commanding { s.jobs.push(.Search) }
+        return
+    }
+    s.palette = .None
+    s.suggest = .None
     s.root = root.clone()
     s.tabs.clear()
     s.places.clear()
@@ -685,6 +692,7 @@ pub fn State.drop_pictures(mut s: State) {
     for p in s.pictures { if p.slot != 0 { s.dropped.push(p.slot) } }
     s.zoomed = .None
     s.pictures.clear()
+    s.pic_epoch += 1
     s.pic_rev += 1
 }
 

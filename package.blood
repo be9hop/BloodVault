@@ -15,12 +15,14 @@ Package {
         macos: Link { c_flags: ["-std=c11", "-w"] }
         linux: Link { c_flags: ["-std=gnu11", "-w"] }
     }
+    grants: [Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }]
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
         Dep { name: "md", source: .Blood }
         Dep { name: "image", source: .Blood }
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
         Dep { name: "syntax", source: .Blood }
     ]
 }

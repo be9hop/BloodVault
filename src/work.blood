@@ -225,30 +225,22 @@ pub fn restore(mut s: vault.app.State, session: str) needs { std.sys.Fs } {
     s.front(front)
 }
 
-/// Runs every queued job. Returns whether there were any.
-pub fn run(mut s: vault.app.State, host: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, vault.plugins.Js } {
-    for slot in std.mem.replace(mut s.dropped, []) { let _ = ui.WindowHost.release_image(host, slot) }
-    if s.jobs.is_empty() { return false }
-    // A job may queue another, such as picking a folder and then reading it.
-    while !s.jobs.is_empty() {
-        let jobs = std.mem.replace(mut s.jobs, [])
-        for job in move jobs { one(mut s, move job, host) }
-    }
-    true
-}
-
-priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, vault.plugins.Js } {
+priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64, mut q: Queue) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js } {
     match job {
         .Toggle(id) => toggle_plugin(mut s, id)
         .Theme => keep_theme(s.light)
         .Plugin { id, command } => run_plugin(mut s, id, command)
         .PickFolder => {
             if s.dirty_tabs() > 0 { s.say("Save your changes before opening another folder", true); return }
+            if std.os.linux() { linux_picker(mut s); return }
             let opts = ui.desktop.OpenFileOptions { title: .Some("Open a folder of notes"), can_choose_files: false, can_choose_directories: true }
             let picked = ui.desktop.open_files(opts) catch { _ => { s.say("The folder picker could not open", true); .None } }
-            if picked is .Some(paths) && paths.len() > 0 { load(mut s, paths[0]) }
+            if picked is .Some(paths) && paths.len() > 0 { s.jobs.push(.Load(paths[0].clone())) }
         }
-        .Load(root) => load(mut s, root)
+        .Load(root) => {
+            s.loading = true
+            q.load = .Some(root.clone())
+        }
         .Read { path, fresh, line, visit, part } => {
             let d = vault.disk.open(s.root, path) catch {
                 std.sys.IoError { kind, path: _ } => {
@@ -281,7 +273,7 @@ priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64) needs { 
         .MakeFolder(path) => {
             if vault.disk.make_folder(s.root, path) is .Some(why) { s.name_error(why); return }
             s.folder_changed("", path)
-            refresh(mut s)
+            q.refresh = true
             s.say("Created $path")
         }
         .MoveFolder { from, to } => move_folder(mut s, from, .Some(to.clone()))
@@ -293,8 +285,11 @@ priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64) needs { 
             learn(mut s, path, d.text)
             if s.tab_of(path) is .Some(i) { s.tabs[i].take(d) }
         }
-        .Picture(path) => picture(mut s, path, host)
-        .Refresh => refresh(mut s)
+        .Picture(path) => {
+            q.check_epoch(s)
+            q.pictures.push(path.clone())
+        }
+        .Refresh => q.refresh = true
         .Tick { path, line, text } => tick(mut s, path, line, text)
         .Today => if clock(mut s) is .Some(now) { s.today(now) }
         .Insert(path) => if clock(mut s) is .Some(now) { s.insert_template(path, now) }
@@ -305,6 +300,10 @@ priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64) needs { 
         }
         .Url(url) => {
             if !vault.path.is_web_url(url) { return }
+            if std.os.linux() {
+                if !linux_browser(url) { s.say("Could not open the link. Install xdg-utils or gio", true) }
+                return
+            }
             ui.desktop.open_url(url) catch { _ => s.say("The browser could not open that link", true) }
         }
         .Copy(text) => if !ui.engine.host_clipboard_write(host, text) { s.say("The clipboard is busy, nothing was copied", true) }
@@ -318,26 +317,30 @@ priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64) needs { 
 /// Longest side of an uploaded picture. Larger ones are averaged down first.
 priv const PICTURE_SIDE: u64 = 1600
 
-/// Reads a picture of the vault and hands it to the window.
-priv fn picture(mut s: vault.app.State, path: str, host: u64) needs { std.sys.Fs, ui.WindowHost } {
-    for i in 0..s.pictures.len() {
-        if s.pictures[i].path == path { s.pictures[i].stamp = vault.disk.picture_stamp(s.root, path) }
-    }
-    let data = vault.disk.read_picture(s.root, path) catch {
-        std.sys.IoError { .. } => { s.say("${vault.path.file_name(path)} could not be read", true); return }
+/// Decode and downsample without touching window-owned image slots.
+priv fn decode(root: str, path: str) -> Pixels needs { std.sys.Fs } {
+    let p = Pixels { stamp: vault.disk.picture_stamp(root, path) }
+    let data = vault.disk.read_picture(root, path) catch {
+        std.sys.IoError { .. } => { p.error = "${vault.path.file_name(path)} could not be read"; return p }
     }
     let img = image.decode(data.view_of(), image.Caps { max_pixels: 40_000_000 }) catch {
-        _ => { s.say("${vault.path.file_name(path)} is not a picture that can be shown", true); return }
+        _ => { p.error = "${vault.path.file_name(path)} is not a picture that can be shown"; return p }
     }
-    let w = img.w.to_u64()
-    let h = img.h.to_u64()
-    if w == 0 || h == 0 { return }
-    let k = (std.num.max(w, h) + PICTURE_SIDE - 1) / PICTURE_SIDE
-    let slot = if k <= 1 { ui.WindowHost.image(host, 0, img.pixels.view_of(), w, h) } else {
-        let small = shrink(img.pixels.view_of(), w, h, k)
-        ui.WindowHost.image(host, 0, small.view_of(), std.num.max(w / k, 1), std.num.max(h / k, 1))
+    p.w = img.w.to_u64()
+    p.h = img.h.to_u64()
+    p.k = (std.num.max(p.w, p.h) + PICTURE_SIDE - 1) / PICTURE_SIDE
+    p.bytes = if p.k <= 1 { move img.pixels } else { shrink(img.pixels.view_of(), p.w, p.h, p.k) }
+    p
+}
+
+priv fn upload(mut s: vault.app.State, path: str, host: u64, p: Pixels) needs { ui.WindowHost } {
+    for i in 0..s.pictures.len() {
+        if s.pictures[i].path == path { s.pictures[i].stamp = p.stamp }
     }
-    if slot != 0 { s.picture_ready(path, slot, w.to_f32(), h.to_f32()) }
+    if !p.error.is_empty() { s.say(p.error.clone(), true); return }
+    if p.w == 0 || p.h == 0 { return }
+    let slot = ui.WindowHost.image(host, 0, p.bytes.view_of(), std.num.max(p.w / p.k, 1), std.num.max(p.h / p.k, 1))
+    if slot != 0 { s.picture_ready(path, slot, p.w.to_f32(), p.h.to_f32()) }
 }
 
 /// Averages every `k` by `k` block of RGBA pixels.
@@ -374,14 +377,7 @@ priv fn learn(mut s: vault.app.State, path: str, text: str) {
     s.ix_rev += 1
 }
 
-priv fn load(mut s: vault.app.State, root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, vault.plugins.Js } {
-    let got = vault.disk.load(root) catch {
-        std.sys.IoError { kind, path: _ } => {
-            s.loading = false
-            s.say("That folder could not be read: $kind", true)
-            return
-        }
-    }
+priv fn install(mut s: vault.app.State, root: str, move got: vault.disk.Loaded) needs { std.sys.Fs, std.sys.Env, vault.plugins.Js } {
     let known = s.root == root
     s.setup = settings(root)
     s.loaded(root, got)
@@ -416,11 +412,13 @@ priv fn clock(mut s: vault.app.State) -> Option<std.time.DateTime> needs { std.s
     .Some(now)
 }
 
+/// A typical refresh compares identical bytes. Normalize only on a mismatch.
+priv fn same_text(a: str, b: str) -> bool {
+    a == b || ((a.contains("\r\n") || b.contains("\r\n")) && plain(a) == plain(b))
+}
+
 /// Notices what other programs did to the folder.
-priv fn refresh(mut s: vault.app.State) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    if s.root.is_empty() { return }
-    // A folder that cannot be read right now is left as it was.
-    let got = vault.disk.load(s.root) catch { std.sys.IoError { .. } => return }
+priv fn reconcile(mut s: vault.app.State, move got: vault.disk.Loaded) needs { std.sys.Fs } {
     s.setup = settings(s.root)
     let same = got.index.len() == s.ix.len() && got.index.folders == s.ix.folders && got.pictures == s.files
     if same {
@@ -431,7 +429,7 @@ priv fn refresh(mut s: vault.app.State) needs { std.sys.Fs, std.sys.Clock, std.t
     let i: u64 = 0
     while same && i < got.index.len() {
         if s.ix.find_path(got.index.notes[i].path) is .Some(id) {
-            same = s.ix.notes[id.to_u64()].path == got.index.notes[i].path && plain(s.ix.notes[id.to_u64()].text) == plain(got.index.notes[i].text)
+            same = s.ix.notes[id.to_u64()].path == got.index.notes[i].path && same_text(s.ix.notes[id.to_u64()].text, got.index.notes[i].text)
         } else { same = false }
         i += 1
     }
@@ -457,7 +455,7 @@ priv fn save(mut s: vault.app.State, path: str, force: bool, auto: bool) -> bool
         }
         .Conflict => {
             s.tabs[i].held = true
-            if auto { s.say("${vault.path.stem(path)} changed on disk. Press Ctrl+S to choose which version to keep", true) }
+            if auto { s.say("${vault.path.stem(path)} changed on disk. Press ${s.key_name("Ctrl+S")} to choose which version to keep", true) }
             else { s.dialog = .Conflict(path.clone()) }
             false
         }

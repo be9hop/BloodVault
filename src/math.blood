@@ -22,6 +22,17 @@ priv fn symbol(name: str) -> str {
         "upsilon" => "υ", "phi" => "φ", "varphi" => "φ", "chi" => "χ", "psi" => "ψ", "omega" => "ω"
         "Gamma" => "Γ", "Delta" => "Δ", "Theta" => "Θ", "Lambda" => "Λ", "Xi" => "Ξ", "Pi" => "Π"
         "Sigma" => "Σ", "Phi" => "Φ", "Psi" => "Ψ", "Omega" => "Ω"
+        "Upsilon" => "Υ", "vartheta" => "ϑ", "varrho" => "ϱ", "varsigma" => "ς", "varpi" => "ϖ"
+        "aleph" => "ℵ", "wp" => "℘", "imath" => "ı", "jmath" => "ȷ"
+        "cong" => "≅", "simeq" => "≃", "asymp" => "≍", "prec" => "≺", "succ" => "≻"
+        "oplus" => "⊕", "otimes" => "⊗", "odot" => "⊙", "bullet" => "∙", "star" => "⋆"
+        "implies" => "⇒", "impliedby" => "⇐", "uparrow" => "↑", "downarrow" => "↓", "updownarrow" => "↕"
+        "longrightarrow" => "⟶", "longleftarrow" => "⟵", "longleftrightarrow" => "⟷", "longmapsto" => "⟼"
+        "ni" => "∋", "supseteq" => "⊇", "nsubseteq" => "⊈", "nsupseteq" => "⊉", "setminus" => "∖"
+        "varnothing" => "∅", "nexists" => "∄", "wedge" => "∧", "vee" => "∨", "lnot" => "¬"
+        "vdash" => "⊢", "models" => "⊨", "top" => "⊤", "bot" => "⊥", "therefore" => "∴", "because" => "∵"
+        "bigcap" => "⋂", "bigcup" => "⋃", "bigvee" => "⋁", "bigwedge" => "⋀", "coprod" => "∐"
+        "iint" => "∬", "iiint" => "∭", "ldotp" => ".", "vdots" => "⋮", "ddots" => "⋱"
         "times" => "×", "div" => "÷", "cdot" => "·", "pm" => "±", "mp" => "∓", "ast" => "∗", "circ" => "∘"
         "le" => "≤", "leq" => "≤", "ge" => "≥", "geq" => "≥", "ne" => "≠", "neq" => "≠", "approx" => "≈"
         "equiv" => "≡", "sim" => "∼", "propto" => "∝", "ll" => "≪", "gg" => "≫"
@@ -41,6 +52,8 @@ priv fn symbol(name: str) -> str {
 priv fn spaced(s: str) -> bool {
     match s {
         "=" | "+" | "−" | "<" | ">" | "×" | "÷" | "±" | "∓" | "≤" | "≥" | "≠" | "≈" | "≡" | "∼" | "∝" | "≪" | "≫" => true
+        "≅" | "≃" | "≍" | "≺" | "≻" | "⊕" | "⊗" | "⊙" | "∙" | "⋆" | "⊢" | "⊨" => true
+        "⟶" | "⟵" | "⟷" | "⟼" | "∋" | "⊇" | "⊈" | "⊉" | "∖" => true
         "→" | "←" | "⇒" | "⇐" | "⇔" | "↔" | "↦" | "∈" | "∉" | "⊂" | "⊆" | "⊃" | "∪" | "∩" | "∧" | "∨" => true
         _ => false
     }
@@ -49,6 +62,7 @@ priv fn spaced(s: str) -> bool {
 priv fn function(name: str) -> bool {
     match name {
         "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "arcsin" | "arccos" | "arctan" | "sinh" | "cosh" | "tanh" => true
+        "coth" | "arg" | "lg" | "hom" | "Pr" | "liminf" | "limsup" | "arccot" | "arcsec" | "arccsc" => true
         "log" | "ln" | "exp" | "lim" | "max" | "min" | "sup" | "inf" | "det" | "gcd" | "mod" | "deg" | "dim" | "ker" => true
         _ => false
     }
@@ -157,6 +171,13 @@ priv fn Reader.one(mut r: Reader, deep: u64, mut out: Vec<Atom>, single: bool) {
             let over = r.arg(deep)
             let under = r.arg(deep)
             out.push(.Frac { over: move over, under: move under })
+        } else if name == "mathbb" {
+            let letter = r.raw()
+            let set = match letter {
+                "N" => "ℕ", "Z" => "ℤ", "Q" => "ℚ", "R" => "ℝ", "C" => "ℂ", "P" => "ℙ", "H" => "ℍ"
+                _ => { r.bad = true; return }
+            }
+            out.push(sym(set))
         } else if name == "sqrt" {
             let body = r.arg(deep)
             out.push(.Root { body: move body })
@@ -337,7 +358,7 @@ priv fn Laid.line(mut l: Laid, x0: f32, y0: f32, x1: f32, y1: f32) {
 
 priv fn big(atoms: Vec<Atom>) -> bool {
     if atoms.len() != 1 { return false }
-    match atoms[0] { .Sym { text, italic: _, space: _ } => text == "∑" || text == "∏" || text == "lim", _ => false }
+    match atoms[0] { .Sym { text, italic: _, space: _ } => match text { "∑" | "∏" | "∐" | "⋂" | "⋃" | "⋀" | "⋁" | "lim" => true, _ => false }, _ => false }
 }
 
 priv fn row(atoms: Vec<Atom>, size: f32) -> Laid needs { vault.page.Metrics } {
