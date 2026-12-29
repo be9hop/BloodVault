@@ -170,14 +170,15 @@ priv struct HookContext { hook_event_name: str, additional_context: str }
 priv struct HookOutput { hook_specific_output: HookContext }
 
 priv fn run_hook(folder: str, project: str, workspace: str, history: str) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, vault.memory.Model } fails { std.sys.IoError } {
-    if !slug(project) || history.is_empty() || !std.path.is_abs(workspace) || !std.path.is_abs(folder) { return false }
+    let flavor = std.path.host_flavor()
+    if !slug(project) || history.is_empty() || !std.path.is_abs_in(flavor, workspace) || !std.path.is_abs_in(flavor, folder) { return false }
     let data = std.bytes.Bytes.new()
     while std.sys.Stdio.read_in_max(mut data, 65536)? != 0 {
         if data.len() > 1048576 { return false }
     }
     if !std.bytes.is_valid_utf8(data.view_of()) { return false }
     let event: Event = std.json.decode(std.text.from_utf8_lossy(data.view_of())) catch { _ => return false }
-    if !std.path.is_abs(event.cwd) || std.sys.Fs.stat(workspace)?.kind != .Dir { return false }
+    if !std.path.is_abs_in(flavor, event.cwd) || std.sys.Fs.stat(workspace)?.kind != .Dir { return false }
     if std.sys.Fs.resolve(event.cwd)? != std.sys.Fs.resolve(workspace)? { return true }
     let root = vault.work.tidy(std.sys.Fs.resolve(folder)?)
     match event.hook_event_name {

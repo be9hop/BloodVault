@@ -34,9 +34,10 @@ pub fn location(history: str, root: str) -> str needs { std.sys.Fs } fails { std
     if info.kind != .Dir { fail std.sys.io(.Invalid, root) }
     let key = "$real/${identity.dev}/${identity.high}/${identity.low}"
     let dir = "$base/approvals/${std.hash.xxh64(key, 0)}"
+    // The missing ancestors may still use LOCALAPPDATA's backslashes.
     let probe = dir.clone()
     while !std.sys.Fs.exists(probe)? {
-        probe = std.path.parent(probe) ?? fail std.sys.io(.Invalid, dir)
+        probe = std.path.parent_in(std.path.host_flavor(), probe) ?? fail std.sys.io(.Invalid, dir)
     }
     if std.sys.Fs.stat(probe)?.kind != .Dir || vault.path.contains(real, std.sys.Fs.resolve(probe)?) || vault.path.contains(real, dir) {
         fail std.sys.io(.Denied, dir)

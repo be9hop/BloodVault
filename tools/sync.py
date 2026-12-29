@@ -308,7 +308,9 @@ def serve(args):
             view(profile, target, dict(cached, state="checking"))
         else:
             view(profile, target, exchange(profile, args.binary))
-        child = subprocess.Popen([args.binary, "--mcp-replica", folder, conf["project"]])
+        # Windows needs explicit inheritable handles for an MCP client's pipes.
+        child = subprocess.Popen([args.binary, "--mcp-replica", folder, conf["project"]],
+                                 stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr)
         stop = threading.Event()
 
         def refresh():

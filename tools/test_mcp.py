@@ -10,6 +10,31 @@ import tempfile
 import threading
 
 
+def directory_link(link, target):
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        # A junction exercises the directory escape without Developer Mode.
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", link, target],
+                       capture_output=True, check=True)
+
+
+def outside_alias(base, vault):
+    try:
+        (vault / "alias.md").symlink_to(base / "outside.md")
+        return "alias.md"
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        target = base / "outside-files"
+        target.mkdir()
+        (target / "outside.md").write_text("private")
+        directory_link(vault / "linked-files", target)
+        return "linked-files/outside.md"
+
+
 def concurrent_update(binary, vault, env, revision):
     ready = threading.Barrier(2, timeout=10)
 
@@ -23,7 +48,7 @@ def concurrent_update(binary, vault, env, revision):
         ]
         packet = "".join(json.dumps(dict(jsonrpc="2.0", **m)) + "\n" for m in messages)
         ready.wait()
-        result = subprocess.run([binary, "--mcp-agent", vault], env=env, input=packet, text=True,
+        result = subprocess.run([binary, "--mcp-agent", vault], env=env, input=packet, text=True, encoding="utf-8",
                                 capture_output=True, timeout=10, check=True)
         reply = json.loads(result.stdout.splitlines()[-1])["result"]
         text = reply["content"][0]["text"]
@@ -65,7 +90,7 @@ def agent_checks(call, vault, state, base, binary, env):
     assert first["status"] == "created"
     path = vault / first["path"]
     assert first["path"] == "Agent Memory/demo/decision/database.md"
-    assert "PostgreSQL" in path.read_text()
+    assert "PostgreSQL" in path.read_text(encoding="utf-8")
     assert remember("database", "Store customer records in PostgreSQL.", kind="decision")["status"] == "unchanged"
     item = context(project="demo", kind="decision")["items"][0]
     assert item["revision"] == first["revision"] and item["client"] == "local-test"
@@ -75,8 +100,8 @@ def agent_checks(call, vault, state, base, binary, env):
     update = remember("database", "Use SQLite.", kind="decision", revision=first["revision"])
     assert update["status"] == "updated" and first["revision"] != update["revision"]
     remember("database", "Stale edit", kind="decision", revision=first["revision"], error=True)
-    assert "SQLite" in path.read_text() and "Stale" not in path.read_text()
-    assert any("PostgreSQL" in p.read_text() for p in state.rglob("*.snap"))
+    assert "SQLite" in path.read_text(encoding="utf-8") and "Stale" not in path.read_text(encoding="utf-8")
+    assert any("PostgreSQL" in p.read_text(encoding="utf-8") for p in state.rglob("*.snap"))
     task = remember("ship", "Publish the release", kind="task")
     assert any(i["path"] == task["path"] for i in json.loads(call("get_tasks"))["items"])
     remember("ship", "Publish the release", kind="task", done=True, revision=task["revision"])
@@ -89,20 +114,20 @@ def agent_checks(call, vault, state, base, binary, env):
     assert page["items"][0]["kind"] == "handoff" and page["items"][0]["text"].endswith("tests.")
     assert context(project="demo", offset=1)["items"][0]["key"] == "database"
     assert context(project="other")["total"] == 1 and context()["total"] == 3
-    records = [json.loads(f.read_text()) for f in state.glob("BloodVault/approvals/*/[0-9]*.json")]
+    records = [json.loads(f.read_text(encoding="utf-8")) for f in state.glob("BloodVault/approvals/*/[0-9]*.json")]
     assert len(records) == 6 and all(r["action"] == "remember" and r["status"] == "applied" for r in records)
     assert all(not r["text"] and not r["before"] for r in records)
-    path.write_text(path.read_text() + "Manual edits\n")
+    path.write_text(path.read_text(encoding="utf-8") + "Manual edits\n")
     remember("database", "Cannot overwrite", kind="decision", revision=update["revision"], error=True)
-    assert path.read_text().endswith("Manual edits\n")
+    assert path.read_text(encoding="utf-8").endswith("Manual edits\n")
     assert context(project="demo")["skipped"] == 1
     ordinary = path.parent / "ordinary.md"
     ordinary.write_text("Hands off")
     remember("ordinary", "Attempt", kind="decision", error=True)
-    assert ordinary.read_text() == "Hands off"
+    assert ordinary.read_text(encoding="utf-8") == "Hands off"
     outside = base / "outside"
     outside.mkdir()
-    (vault / "Agent Memory" / "linked").symlink_to(outside, target_is_directory=True)
+    directory_link(vault / "Agent Memory" / "linked", outside)
     remember("test", "No", project="linked", error=True)
     assert not list(outside.iterdir())
     shared = remember("shared", "Original", project="race")
@@ -113,13 +138,16 @@ def agent_checks(call, vault, state, base, binary, env):
 
     history = state / "BloodVault/history"
     history.rename(base / "saved-history")
-    history.symlink_to(vault, target_is_directory=True)
+    directory_link(history, vault)
     try:
         remember("shared", "Unrecoverable", project="race", revision=item["revision"], error=True)
         assert context(project="race")["items"] == [item]
         assert not list(vault.rglob("*.snap"))
     finally:
-        history.unlink()
+        if history.is_symlink():
+            history.unlink()
+        else:
+            history.rmdir()
         (base / "saved-history").rename(history)
 
 
@@ -134,7 +162,7 @@ def session_checks(call, binary, vault, env, base, state):
         packet = dict(hook_event_name=event, cwd=str(cwd), session_id="session-a",
                       transcript_path=str(base / "do-not-open"), **extra)
         result = subprocess.run([binary, "--session-hook", vault, "shop", base], env=env,
-                                input=json.dumps(packet), text=True, capture_output=True, timeout=5)
+                                input=json.dumps(packet), text=True, encoding="utf-8", capture_output=True, timeout=5)
         assert result.returncode == expect, result.stderr
         return result.stdout
 
@@ -142,6 +170,9 @@ def session_checks(call, binary, vault, env, base, state):
     assert not hook("Stop")
     assert not (vault / "Agent Memory/shop").exists()
     assert not hook("SessionStart", cwd=vault)
+    if os.name == "nt":
+        assert not hook("Stop", cwd=base.as_posix())
+        assert not hook("Stop", cwd=base.drive + "relative", expect=1)
     assert not hook("Unknown", expect=1)
     for bad in ["", "../demo", "x/y"]:
         call("start_session", project=bad, error=True)
@@ -175,10 +206,10 @@ def session_checks(call, binary, vault, env, base, state):
     call("supersede_memory", error=True, **pair)
     assert replacement.read_bytes() == saved + b"External edit"
     replacement.write_bytes(saved)
-    assert "PostgreSQL" in (vault / old["path"]).read_text()
+    assert "PostgreSQL" in (vault / old["path"]).read_text(encoding="utf-8")
     assert json.loads(call("supersede_memory", **pair))["status"] == "superseded"
-    assert "db-new" in (vault / old["path"]).read_text()
-    assert any("Database: PostgreSQL" in p.read_text() for p in state.rglob("*.snap"))
+    assert "db-new" in (vault / old["path"]).read_text(encoding="utf-8")
+    assert any("Database: PostgreSQL" in p.read_text(encoding="utf-8") for p in state.rglob("*.snap"))
     assert not tool("project_context", kind="fact", key="db-old")["items"]
     assert tool("project_context", kind="fact")["skipped"] == 0
     assert tool("consolidate_memories")["total"] == 0
@@ -192,7 +223,7 @@ def session_checks(call, binary, vault, env, base, state):
     assert tool("consolidate_memories", merge_duplicates=True)["merged"] == 1
     assert tool("consolidate_memories", merge_duplicates=True)["merged"] == 0
     assert tool("project_context", kind="fact")["items"][0]["revision"] == second["revision"]
-    assert "second" in (vault / newer["path"]).read_text()
+    assert "second" in (vault / newer["path"]).read_text(encoding="utf-8")
 
     assert not hook("Stop", last_assistant_message="NEVER_SAVE_THIS" * 5000)
     assert not hook("Stop", expect=1, last_assistant_message="x" * 1050000)
@@ -221,14 +252,14 @@ def session_checks(call, binary, vault, env, base, state):
         row, = tool("project_context", kind="task", key=f"t-{i}")["items"]
         save(row["key"], row["text"], kind="task", done=True, revision=row["revision"])
     target = vault / second["path"]
-    target.write_text(target.read_text() + "Edited externally\n")
+    target.write_text(target.read_text(encoding="utf-8") + "Edited externally\n")
     assert tool("start_session")["skipped"] == 1
     assert not tool("project_context", kind="fact")["items"]
     assert not hook("Stop", cwd=vault)
     checkpoint = vault / auto["path"]
     checkpoint.write_text("Human notes")
     assert not hook("SessionEnd", expect=1)
-    assert checkpoint.read_text() == "Human notes"
+    assert checkpoint.read_text(encoding="utf-8") == "Human notes"
     assert all(b"NEVER_SAVE_THIS" not in p.read_bytes() for p in state.rglob("*") if p.is_file())
     assert all(b"NEVER_SAVE_THIS" not in p.read_bytes() for p in vault.rglob("*.md") if not p.is_symlink())
 
@@ -243,7 +274,7 @@ def ranking_checks(call, binary, vault, base, env, state):
     def prompt(text, cwd=base):
         args = [binary, "--session-hook", vault, "ranking", base]
         event = dict(hook_event_name="UserPromptSubmit", session_id="fixture", prompt=text, cwd=str(cwd))
-        result = subprocess.run(args, env=env, input=json.dumps(event), text=True,
+        result = subprocess.run(args, env=env, input=json.dumps(event), text=True, encoding="utf-8",
                                 capture_output=True, timeout=10, check=True)
         if not result.stdout:
             return []
@@ -274,7 +305,7 @@ def ranking_checks(call, binary, vault, base, env, state):
     assert hit["memory"]["importance"] == "high" and hit["memory"]["revision"] == revised["revision"]
     assert hit["ranking"]["importance"] == 80 and hit["ranking"]["recency"] == 40
     assert hit["ranking"]["project"] == 120 and sum(hit["ranking"].values()) == hit["score"]
-    assert hit["text"] == (vault / hit["path"]).read_text().splitlines()[hit["line"] - 1]
+    assert hit["text"] == (vault / hit["path"]).read_text(encoding="utf-8").splitlines()[hit["line"] - 1]
     assert any(i["path"] == other["path"] for i in recall(text, project="ranking")["items"])
     archived = save("imports", "When importing orders, skip duplicates by checking the original order ID.")
     for i in range(6):
@@ -296,7 +327,7 @@ def ranking_checks(call, binary, vault, base, env, state):
     assert len(hits) == 3 and all(i["memory"]["project"] == "ranking" for i in hits)
     assert prompt(text + "\nprivate-query-token")[0]["path"] == revised["path"]
     path = vault / revised["path"]
-    path.write_text(path.read_text() + "Manual change\n")
+    path.write_text(path.read_text(encoding="utf-8") + "Manual change\n")
     edited, = recall(text + " #memory/fact", project="ranking", project_only=True)["items"]
     assert not edited.get("memory") and not edited["ranking"]["recency"] and not edited["ranking"]["importance"]
     assert not prompt(text + " #memory/fact #project/ranking #missing")
@@ -338,7 +369,7 @@ def maintenance_checks(call, binary, vault, base, env):
     args[0], args[2] = binary, vault
 
     def cli(argv):
-        result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10, check=True)
+        result = subprocess.run(argv, env=env, capture_output=True, text=True, encoding="utf-8", timeout=10, check=True)
         return json.loads(result.stdout)
 
     assert cli(args[:-1]) == report
@@ -355,11 +386,11 @@ def maintenance_checks(call, binary, vault, base, env):
     for event, count in [("Stop", 1), ("SessionEnd", 0)]:
         packet = dict(hook_event_name=event, cwd=str(base))
         subprocess.run([binary, "--session-hook", vault, "store", base], env=env, check=True,
-                       input=json.dumps(packet), text=True, capture_output=True, timeout=5)
+                       input=json.dumps(packet), text=True, encoding="utf-8", capture_output=True, timeout=5)
         assert tool("maintain_memories")["eligible"] == count
     duplicate("explicit-copy")
     assert tool("maintain_memories", apply=True)["merged"] == 1
-    assert manual.read_text() == "Human text"
+    assert manual.read_text(encoding="utf-8") == "Human text"
     assert {r["revision"] for r in tool("project_context", kind="fact")["items"]} == {
         main["revision"], other["revision"]}
 
@@ -374,7 +405,7 @@ def coordination_checks(binary, base):
 
     def connect():
         proc = subprocess.Popen([binary, "--mcp-agent", vault], env=env, stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, text=True, encoding="utf8")
+                                stdout=subprocess.PIPE, text=True, encoding="utf-8")
         timeout = threading.Timer(30, proc.kill)
         timeout.start()
         workers.append((proc, timeout))
@@ -479,7 +510,7 @@ def coordination_checks(binary, base):
         assert "- [x] Deliver invoices" in a("read_note", path=done["path"])
         a("claim_task", key="ship", error=True)
         assert list(state.rglob("*.snap"))
-        records = [json.loads(f.read_text()) for f in state.glob("BloodVault/approvals/*/[0-9]*.json")]
+        records = [json.loads(f.read_text(encoding="utf-8")) for f in state.glob("BloodVault/approvals/*/[0-9]*.json")]
         assert len(records) == 7 and all(r["status"] == "applied" for r in records)
         assert {r["action"] for r in records} >= {"task-claim", "task-progress", "task-handoff", "task-complete"}
         assert all(not r["text"] and not r["before"] for r in records)
@@ -505,7 +536,7 @@ def coordination_checks(binary, base):
         path = vault / small["path"]
         path.write_text("Manual edit\n")
         b("update_task", key="small", action="complete", revision=small["revision"], error=True)
-        assert a("task_board")["skipped"] == 1 and path.read_text() == "Manual edit\n"
+        assert a("task_board")["skipped"] == 1 and path.read_text(encoding="utf-8") == "Manual edit\n"
     finally:
         for proc, timeout in workers:
             timeout.cancel()
@@ -520,17 +551,17 @@ def verify(binary, base, mode):
     vault = base / "Notes With Spaces"
     vault.mkdir()
     note = vault / "Home.md"
-    note.write_text("# Overview\nSee [[Plan]]\n- [ ] pick apricots\n- [x] done\n", encoding="utf8")
+    note.write_bytes(b"# Overview\nSee [[Plan]]\n- [ ] pick apricots\n- [x] done\n")
     (vault / "Plan.md").write_text("# Start\ncafé\n# End\nfinish\n", encoding="utf8")
     (vault / ".hidden").mkdir()
     (vault / ".hidden/secret.md").write_text("private")
     (base / "outside.md").write_text("private")
-    (vault / "alias.md").symlink_to(base / "outside.md")
+    alias = outside_alias(base, vault)
     (vault / "large.md").write_text("x" * 70000)
     state = base / "local-state"
     env = dict(os.environ, HOME=str(base), XDG_STATE_HOME=str(state), LOCALAPPDATA=str(state))
     proc = subprocess.Popen([binary, mode, vault], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            text=True, encoding="utf8")
+                            text=True, encoding="utf-8")
     timeout = threading.Timer(30, proc.kill)
     timeout.start()
     serial = 0
@@ -594,7 +625,7 @@ def verify(binary, base, mode):
                 return call("propose_change", action=action, path=path, text=text, **kwargs)
 
             original = note.read_bytes()
-            for path in ["../outside.md", "alias.md", ".hidden/secret.md", "HOME.md", "missing.md"]:
+            for path in ["../outside.md", alias, ".hidden/secret.md", "HOME.md", "missing.md"]:
                 submit(path=path, error=True)
             submit(action="delete", error=True)
             submit(action="create", path="Work/New.md", error=True)
@@ -614,19 +645,19 @@ def verify(binary, base, mode):
             assert note.read_bytes() == original and not (vault / "Inbox").exists()
             queue = list(state.glob("BloodVault/approvals/*/pending/*.json"))
             assert len(queue) == 3
-            assert all(json.loads(f.read_text())["client"] == "local-test" for f in queue)
+            assert all(json.loads(f.read_text(encoding="utf-8"))["client"] == "local-test" for f in queue)
         else:
             request("tools/call", {"name": "propose_change", "arguments": {
                 "path": "Home.md", "action": "append", "text": "unapproved"}}, refused=True)
-            assert not state.exists() and "unapproved" not in note.read_text()
-        assert call("read_note", path="Home.md") == note.read_text()
+            assert not state.exists() and "unapproved" not in note.read_text(encoding="utf-8")
+        assert call("read_note", path="Home.md") == note.read_text(encoding="utf-8")
         excerpt = call("read_note", path="Plan.md", section="Start")
         assert "café" in excerpt and "finish" not in excerpt
         assert json.loads(call("search_notes", query="cafe"))["items"][0]["path"] == "Plan.md"
         assert json.loads(call("get_backlinks", path="Plan.md"))["items"][0]["line"] == 2
         tasks = json.loads(call("get_tasks"))["items"]
         assert len(tasks) == 1 and tasks[0]["text"] == "pick apricots"
-        for path in ("../outside.md", str(base / "outside.md"), "alias.md", ".hidden/secret.md",
+        for path in ("../outside.md", str(base / "outside.md"), alias, ".hidden/secret.md",
                      "large.md", "HOME.md"):
             call("read_note", error=True, path=path)
         assert not json.loads(call("search_notes", query="private"))["items"]
@@ -645,17 +676,19 @@ def verify(binary, base, mode):
             assert answer["mode"] == "keywords"
         assert not recall("antibiotics #journal", context_path="Journal.md")["items"]
         assert not recall("private #hidden")["items"]
-        assert all(i["path"] not in ("alias.md", ".hidden/secret.md") for i in recall("private")["items"])
-        for args in [{"context_path": "../outside.md"}, {"context_path": "alias.md"}, {"limit": 0}, {"limit": 13}]:
+        assert all(i["path"] not in (alias, ".hidden/secret.md") for i in recall("private")["items"])
+        for args in [{"context_path": "../outside.md"}, {"context_path": alias}, {"limit": 0}, {"limit": 13}]:
             call("recall_memories", query="visit", error=True, **args)
         for q in [" ", "#journal", "x" * 513]:
             call("recall_memories", query=q, error=True)
-        assert memory.read_text().endswith(body + "\n")
+        assert memory.read_text(encoding="utf-8").endswith(body + "\n")
         memory.write_text("New text\n")
         assert not recall("antibiotics #journal")["items"]
         memory.unlink()
         assert all(i["path"] != "Journal.md" for i in recall("antibiotics")["items"])
-        note.write_text("External change\n")
+        note.write_bytes(b"External change\r\n")
+        assert call("read_note", path="Home.md") == "External change\r\n"
+        note.write_bytes(b"External change\n")
         assert call("read_note", path="Home.md") == "External change\n"
         vault.rename(base / "previous")
         vault.mkdir()
