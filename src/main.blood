@@ -1,7 +1,7 @@
 /// BloodVault: `bloodvault [FOLDER]` opens a window, `bloodvault --bench FOLDER` measures without one.
 namespace vault
 
-priv const VERSION: str = "0.6.0"
+priv const VERSION: str = "0.7.0"
 priv const USAGE: str = "usage: bloodvault [FOLDER]\n       bloodvault --bench FOLDER [QUERY ...]\n       bloodvault --version\n"
 
 @derive(Copy, Eq, Show)
@@ -48,6 +48,7 @@ priv fn window_loop(root: str, inbox: std.sync.Channel<vault.work.Request>, outb
     r.font(vault.page.ITALIC, if mac { "HelveticaNeue-Italic" } else { "SegoeUI-Italic" })
     r.font(vault.page.BOLD_ITALIC, if mac { "HelveticaNeue-BoldItalic" } else { "SegoeUI-BoldItalic" })
     let s = vault.app.State.new()
+    s.history = vault.history.home()
     s.light = vault.work.light_kept()
     s.mac = mac
     if !root.is_empty() {

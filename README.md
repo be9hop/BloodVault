@@ -9,7 +9,7 @@
 
 [![Written in Blood](https://img.shields.io/badge/Written_in-Blood-a31d32?style=flat-square)](src/main.blood)
 
-A native app for folders of Markdown notes, written in [Blood](https://github.com/anomalyco/blood). It opens an Obsidian vault as it is: plain `.md` files, `[[wikilinks]]`, `#tags` and YAML frontmatter. One executable, no browser engine, no account.
+An independent, Mac-first workspace for Markdown notes shared with AI agents. [be9hop/BloodVault](https://github.com/be9hop/BloodVault) runs locally and opens an existing vault in place. Your notes stay in plain Markdown.
 
 ![A note with its backlinks and tags](docs/vault.png)
 
@@ -146,26 +146,32 @@ So far the one tried with its real released code is [Sort and Permute lines](htt
 
 `Ctrl` with a click, or the middle button, opens a link or a result in a new tab. On a Mac, read `Cmd` for `Ctrl`. Go back and forward with `Cmd+[` and `Cmd+]`. In the editor, `Cmd+Left/Right` moves to the ends of a line and `Cmd+Up/Down` to the ends of the document. Use `Option+Left/Right` to move by word and `Option+Backspace/Delete` to delete by word. Hold `Shift` while moving to select text.
 
-## Download
+## Build on macOS
 
-Get `bloodvault.exe` from the [latest release](https://github.com/DevModee/BloodVault/releases/latest) and run it. There is no installer. It needs 64-bit Windows and nothing else installed. The file is not signed, so SmartScreen may warn the first time. Its SHA-256 is in the release.
-
-The same release has builds for Linux (x86_64, glibc 2.38 or newer, Vulkan) and macOS (Apple Silicon, 15 or newer, not signed). They are experimental: CI builds them and they pass the tests, but nobody has used them by hand yet. Each one has a `README.txt` with how to run it.
-
-When building this branch on Linux, install Zenity or KDialog for the folder picker and `xdg-open` (xdg-utils) or `gio` for HTTP and HTTPS links. BloodVault looks for these helpers in `/usr/bin`. You can also pass the folder on the command line.
-
-## Build
-
-You need Blood 0.0.25, and Clang and LLD 22 for the C parts: its UI package and the plugin engine.
+On an Apple Silicon Mac running macOS 15 or later, install Blood 0.0.25, Python 3 and the Xcode command line tools. From the repository root, run
 
 ```sh
-blood build -o dist/bloodvault.exe
-dist/bloodvault.exe path/to/vault
+blood pkg fetch
+blood test src
+python3 tools/build_macos.py
+open dist/BloodVault.app
 ```
 
-Without a folder it opens the last one, or asks. Run the tests with `blood test src`.
+The script builds the executable, renders the Dock icon and signs the app locally. It does not notarize the app for distribution. Drag the bundle to Applications to keep it. Without a folder, BloodVault reopens the previous vault or offers a folder picker.
 
-A program built that way needs the Visual C++ runtime on the PC that runs it. The released one is built with `python tools/build_release.py`, which links that part in.
+## Note history and conflicts
+
+Open the command palette with `Cmd+P` and select **Note history and recovery**. Save any pending edits first. Use **Older** and **Newer** to compare snapshots with the current note. The preview shows an excerpt at the first change. **Restore version** saves the current contents to history before replacing them.
+
+If another process edits your unsaved note, automatic saving pauses. Press `Cmd+S` to compare your edits with the disk version. **Keep my edits** saves a copy of the disk version first. **Use disk version** preserves your unsaved text in history. If the disk version changes again during review, BloodVault asks you to review the new version.
+
+History keeps up to 20 unencrypted snapshots per vault and note path. On macOS the default location is `~/.local/state/BloodVault/history` (or under `XDG_STATE_HOME` if set). BloodVault saves the version it replaces and the previous text of an open, unedited note when it reloads an external change. It cannot record every write by another program. History stays at the original path key after a rename or delete. Keep a separate backup.
+
+## Other platforms
+
+For Linux, install Zenity or KDialog for the folder picker and `xdg-open` (xdg-utils) or `gio` for HTTP and HTTPS links. BloodVault looks for these helpers in `/usr/bin`. You can also pass the folder on the command line.
+
+On Windows, use Blood 0.0.25 with Clang and LLD 22. Run `blood build -o dist/bloodvault.exe` or use `python tools/build_release.py` to link the Visual C++ runtime statically.
 
 ## Measurements
 
@@ -205,7 +211,7 @@ What the numbers mean:
 
 Every path goes through one function that refuses `..`, absolute paths, drive letters, alternate streams and device names. A `[[../../secret]]` link does nothing. Junctions and symbolic links are not followed. `node_modules` and every folder whose name starts with a dot, such as `.git` and `.obsidian`, are skipped.
 
-Only `http` and `https` links open, in your browser. `javascript:`, `file:` and program paths are refused. BloodVault makes no network requests of its own. Outside the vault it writes the path of the last folder, the theme, and the tabs open in each one with your place in each note, in `%APPDATA%\BloodVault`. The settings in `.obsidian` are read and never written, and which plugins you turned on is kept in `%APPDATA%\BloodVault` too.
+Only `http` and `https` links open, in your browser. `javascript:`, `file:` and program paths are refused. BloodVault makes no network requests of its own. BloodVault stores session and theme settings in the user configuration folder and version snapshots in the user state folder. The settings in `.obsidian` are read and never written, and which plugins you turned on is kept in `%APPDATA%\BloodVault` too.
 
 ## Limits
 
@@ -215,7 +221,7 @@ Only `http` and `https` links open, in your browser. `javascript:`, `file:` and 
 - If the operating system cannot watch every directory, BloodVault checks for changes about every 15 seconds. Returning to the window also triggers a refresh.
 - Moving folders and rewriting links still run on the window thread and can pause the app in a large vault.
 - The graph draws up to a few thousand links one by one. In a larger vault it draws a sample of them, and all the links of the point under the pointer.
-- Windows x64 is the build in daily use. The Linux and macOS builds are experimental.
+- The Mac bundle is for local use. Test new builds on a copy of important notes.
 - Blood itself is before 1.0 and calls its Windows UI experimental.
 
 ## License

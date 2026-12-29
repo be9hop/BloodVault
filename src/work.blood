@@ -252,8 +252,10 @@ priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64, mut q: Q
             s.show(path, d, fresh, line, visit, .None)
             s.seek_part(part)
         }
-        .Save { path, force } => { let _ = save(mut s, path, force, false) }
-        .Autosave(path) => if s.tab_of(path) is .Some(i) && s.tabs[i].dirty { let _ = save(mut s, path, false, true) }
+        .Save { path, expected } => { let _ = save(mut s, path, expected, false) }
+        .History { path, offset } => history(mut s, path, offset)
+        .Restore { path, id, expected, snapshot } => restore_version(mut s, path, id, expected, snapshot)
+        .Autosave(path) => if s.tab_of(path) is .Some(i) && s.tabs[i].dirty { let _ = save(mut s, path, .None, true) }
         .CloseSaved(path) => if s.tab_of(path) is .Some(i) {
             if s.tabs[i].dirty { s.ask_unsaved(i) } else { s.close_tab(i) }
         }
@@ -278,12 +280,16 @@ priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64, mut q: Q
         }
         .MoveFolder { from, to } => move_folder(mut s, from, .Some(to.clone()))
         .TrashFolder(path) => move_folder(mut s, path, .None)
-        .Reload(path) => {
+        .Reload { path, expected } => {
             let d = vault.disk.open(s.root, path) catch {
                 std.sys.IoError { kind, path: _ } => { s.say("${vault.path.stem(path)} could not be read: $kind", true); return }
             }
-            learn(mut s, path, d.text)
-            if s.tab_of(path) is .Some(i) { s.tabs[i].take(d) }
+            if s.tab_of(path) is .Some(i) {
+                if d.stamp != expected { conflict(mut s, i); return }
+                remember_tab(s, i) catch { _ => { s.say("Could not back up your edits. Reload cancelled", true); return } }
+                learn(mut s, path, d.text)
+                s.tabs[i].take(d)
+            }
         }
         .Picture(path) => {
             q.check_epoch(s)
@@ -394,7 +400,10 @@ priv fn follow_disk(mut s: vault.app.State) needs { std.sys.Fs } {
     for i in 0..s.tabs.len() {
         if s.tabs[i].dirty { continue }
         let d = vault.disk.open(s.root, s.tabs[i].path) catch { std.sys.IoError { .. } => continue }
-        if d.stamp != s.tabs[i].stamp { s.tabs[i].take(d) }
+        if d.stamp != s.tabs[i].stamp {
+            remember_tab(s, i) catch { _ => { s.say("Could not save the old version. Refresh paused for this note", true); continue } }
+            s.tabs[i].take(d)
+        }
     }
 }
 
@@ -438,12 +447,12 @@ priv fn reconcile(mut s: vault.app.State, move got: vault.disk.Loaded) needs { s
     follow_disk(mut s)
 }
 
-priv fn save(mut s: vault.app.State, path: str, force: bool, auto: bool) -> bool needs { std.sys.Fs } {
+priv fn save(mut s: vault.app.State, path: str, expected: Option<u64>, auto: bool) -> bool needs { std.sys.Fs } {
     let i = s.tab_of(path) ?? s.tabs.len()
     if i >= s.tabs.len() { return false }
     let text = s.tabs[i].buf.text.clone()
-    let d = vault.disk.Doc { text: text.clone(), crlf: s.tabs[i].crlf, bom: s.tabs[i].bom, read_only: s.tabs[i].read_only, stamp: s.tabs[i].stamp }
-    match vault.disk.save(s.root, path, d, force) {
+    let d = vault.disk.Doc { text: text.clone(), crlf: s.tabs[i].crlf, bom: s.tabs[i].bom, read_only: s.tabs[i].read_only, stamp: expected ?? s.tabs[i].stamp }
+    match vault.disk.save(s.root, path, d, false, true, s.history) {
         .Done(stamp) => {
             s.tabs[i].stamp = stamp
             s.tabs[i].saved = text.clone()
@@ -456,7 +465,7 @@ priv fn save(mut s: vault.app.State, path: str, force: bool, auto: bool) -> bool
         .Conflict => {
             s.tabs[i].held = true
             if auto { s.say("${vault.path.stem(path)} changed on disk. Press ${s.key_name("Ctrl+S")} to choose which version to keep", true) }
-            else { s.dialog = .Conflict(path.clone()) }
+            else { conflict(mut s, i) }
             false
         }
         .Failed(why) => { s.tabs[i].held = true; s.say("Not saved: $why", true); false }
@@ -469,7 +478,7 @@ priv fn tick(mut s: vault.app.State, path: str, line: u32, expect: str) needs { 
         if s.tabs[i].read_only { s.say("This file is not UTF-8 text, so it opens read-only", true); return }
         if vault.tasks.box_at(s.tabs[i].buf.text, line, expect) is .Some(at) {
             s.tabs[i].flip(at)
-            let _ = save(mut s, path, false, true)
+            let _ = save(mut s, path, .None, true)
         } else { s.say("That task has changed. Open the note to see it", true) }
         return
     }
@@ -481,7 +490,7 @@ priv fn tick(mut s: vault.app.State, path: str, line: u32, expect: str) needs { 
         let mark: str = if d.text.byte(at + 1) == ' ' { "x" } else { " " }
         let text = "${d.text[0..at + 1]}$mark${d.text[at + 2..d.text.len()]}"
         let next = vault.disk.Doc { text: text.clone(), crlf: d.crlf, bom: d.bom, read_only: false, stamp: d.stamp }
-        match vault.disk.save(s.root, path, next) {
+        match vault.disk.save(s.root, path, next, false, true, s.history) {
             .Done(_) => learn(mut s, path, text)
             .Conflict => s.say("${vault.path.stem(path)} changed on disk. Try again", true)
             .Failed(why) => s.say("Not saved: $why", true)
@@ -541,7 +550,7 @@ priv fn rename(mut s: vault.app.State, from: str, to: str) needs { std.sys.Fs } 
 priv fn rewrite(mut s: vault.app.State, path: str, text: str) -> bool needs { std.sys.Fs } {
     let d = vault.disk.open(s.root, path) catch { std.sys.IoError { .. } => return false }
     let next = vault.disk.Doc { text: plain(text), crlf: d.crlf, bom: d.bom, read_only: d.read_only, stamp: d.stamp }
-    if !(vault.disk.save(s.root, path, next) is .Done(_)) { return false }
+    if !(vault.disk.save(s.root, path, next, false, true, s.history) is .Done(_)) { return false }
     learn(mut s, path, next.text)
     if s.tab_of(path) is .Some(i) {
         let now = vault.disk.open(s.root, path) catch { std.sys.IoError { .. } => return true }
@@ -602,7 +611,7 @@ priv fn move_folder(mut s: vault.app.State, from: str, to: Option<str>) needs { 
     let updated: u64 = 0
     let failed: u64 = 0
     for e in edits {
-        if vault.disk.save(s.root, e.path, e.doc, false, true) is .Done(_) { updated += e.count }
+        if vault.disk.save(s.root, e.path, e.doc, false, true, s.history) is .Done(_) { updated += e.count }
         else { failed += 1 }
     }
     let got = vault.disk.load(s.root) catch { std.sys.IoError { .. } => {

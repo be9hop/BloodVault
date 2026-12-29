@@ -1717,9 +1717,12 @@ priv fn zoom(th: Look, s: vault.app.State, slot: u64, mut v: ui.View<vault.app.M
 
 priv fn dialog(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
     let back = scrim(mut v)
-    v.col("dialog", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { top: 150.0 }, style: back }) { mut v =>
+    let compare = s.dialog is .Conflict(_) || s.dialog is .History(_)
+    let width: f32 = if compare { std.num.min(s.w - 48.0, 920.0) } else { 460.0 }
+    let top = if compare { std.num.max(12.0, (s.h - 340.0) / 2.0) } else { 150.0 }
+    v.col("dialog", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { top }, style: back }) { mut v =>
         let style = card(th, mut v)
-        v.col("card", ui.Box { w: fixed(460.0), h: .Hug, gap: 14.0, pad: ui.Insets.all(22.0), style }) { mut v =>
+        v.col("card", ui.Box { w: fixed(width), h: .Hug, gap: 14.0, pad: ui.Insets.all(22.0), style }) { mut v =>
             let head = v.style(ui.Style { overlay: true, font: ui.Font.sized(16.0, 2), color: .Some(rgb(th.text)) })
             let text = v.style(ui.Style { overlay: true, font: ui.Font.sized(13.5, 0), color: .Some(rgb(th.soft)) })
             match s.dialog {
@@ -1750,10 +1753,21 @@ priv fn dialog(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
                     v.text("text", what, text)
                     buttons(th, mut v, "Save", .Answer(.Save), .Some("Discard"), .Answer(.Discard))
                 }
-                .Conflict(path) => {
+                .Conflict(r) => {
                     v.text("head", "This note changed on disk", head)
-                    v.text("text", "Another program wrote ${vault.path.stem(path)} after you opened it. Nothing was saved yet.", text)
-                    buttons(th, mut v, "Use the version on disk", .Answer(.Reload), .Some("Overwrite it"), .Answer(.Overwrite))
+                    comparison(th, mut v, r, width - 44.0, "Your edits", "On disk")
+                    buttons(th, mut v, "Keep my edits", .Answer(.Overwrite), .Some("Use disk version"), .Answer(.Reload))
+                }
+                .History(r) => {
+                    v.text("head", "Note history  ·  ${r.when}", head)
+                    comparison(th, mut v, r, width - 44.0, "Current", "Earlier version")
+                    let nav = v.style(ui.Style { overlay: true, font: ui.Font.aligned(13.0, 1, .Center), color: .Some(rgb(th.text)), ..press(th, 7.0, .Some(rgb(th.raised))) })
+                    v.row("versions", ui.Box { w: .Fill, h: fixed(30.0), gap: 10.0, align: .Center }) { mut v =>
+                        if r.offset + 1 < r.count { v.button_box("older", "Older", fixed(76.0), fixed(30.0), nav, .History(r.offset + 1)) }
+                        v.text("index", "${r.offset + 1} of ${r.count}  ·  newest first", text)
+                        if r.offset > 0 { v.button_box("newer", "Newer", fixed(76.0), fixed(30.0), nav, .History(r.offset - 1)) }
+                    }
+                    buttons(th, mut v, "Restore version", .Answer(.Save), .None)
                 }
                 .Delete(path) => {
                     v.text("head", "Delete this note?", head)
@@ -1785,5 +1799,27 @@ priv fn buttons(th: Look, mut v: ui.View<vault.app.Msg>, main: str, move msg: va
         }
         let w = v.measure_text(main, font) + 36.0
         v.button_box("main", main, fixed(w), fixed(34.0), red, move msg)
+    }
+}
+
+/// Show the first change without laying out two potentially multi-megabyte notes.
+priv fn comparison(th: Look, mut v: ui.View<vault.app.Msg>, r: vault.app.Review, width: f32, left: str, right: str) {
+    let paper = v.style(ui.Style { bg: .Some(rgb(th.code_back)), radius: 8.0, clip_children: true })
+    let title = v.style(ui.Style { font: ui.Font.sized(13.0, 0), color: .Some(rgb(th.soft)) })
+    let caption = fit(mut v, "Excerpt at line ${r.line}  ·  ${r.path}", width - 8.0, 13.0, 0)
+    v.text("source", caption, title)
+    let w = (width - 12.0) / 2.0
+    v.row("compare", ui.Box { w: .Fill, h: fixed(146.0), gap: 12.0 }) { mut v =>
+        for side in 0..2u64 {
+            v.row("pane$side", ui.Box { w: fixed(w), h: fixed(146.0), style: paper }) { mut v =>
+                put(mut v, if side == 0 { left } else { right }, 12.0, 18.0, w - 24.0, 13.0, 2, th.soft)
+                let lines = if side == 0 { r.left.clone() } else { r.right.clone() }
+                if lines.is_empty() { put(mut v, "End of note", 12.0, 44.0, w - 24.0, 12.0, 0, th.muted) }
+                for i in 0..lines.len() {
+                    let shown = fit(mut v, lines[i], w - 32.0, 12.0, vault.page.MONO)
+                    put(mut v, shown, 12.0, 44.0 + i.to_f32() * 21.0, w - 24.0, 12.0, vault.page.MONO, if i == 0 { th.link } else { th.text })
+                }
+            }
+        }
     }
 }

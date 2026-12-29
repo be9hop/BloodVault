@@ -123,7 +123,7 @@ pub fn decode(data: [u8]) -> Doc {
     Doc { text: move text, crlf, bom, read_only, stamp }
 }
 
-priv fn encode(d: Doc) -> std.bytes.Bytes {
+pub fn encode(d: Doc) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(d.text.len() + 3)
     if d.bom { out.push_bytes([0xEF, 0xBB, 0xBF]) }
     if d.crlf { out.push_str(d.text.replace("\n", "\r\n")) } else { out.push_str(d.text) }
@@ -175,15 +175,24 @@ pub fn read_picture(root: str, rel: str) -> std.bytes.Bytes needs { std.sys.Fs }
 
 /// Writes `d` over `rel` unless the file on disk is no longer the one `d` came from.
 /// `force` skips that check after the user has chosen to overwrite.
-pub fn save(root: str, rel: str, d: Doc, force: bool = false, require_existing: bool = false) -> Saved needs { std.sys.Fs } {
+pub fn save(root: str, rel: str, d: Doc, force: bool = false, require_existing: bool = false, history: str = "") -> Saved needs { std.sys.Fs } {
     if d.read_only { return .Failed("this file is not UTF-8 text") }
     try {
         let full = locate(root, rel)?
-        if !force && (require_existing || std.sys.Fs.exists(full)?) {
-            let now = std.sys.Fs.read_regular_bounded(full, vault.index.MAX_NOTE_BYTES)?
-            if std.hash.xxh64(now.view_of(), 0) != d.stamp { return .Conflict }
-        }
         let data = encode(d)
+        if !history.is_empty() && data.len() > vault.index.MAX_NOTE_BYTES { return .Failed("Note is too large to recover safely") }
+        if require_existing || std.sys.Fs.exists(full)? {
+            let now = std.sys.Fs.read_regular_bounded(full, vault.index.MAX_NOTE_BYTES)?
+            let stamp = std.hash.xxh64(now.view_of(), 0)
+            if !force && stamp != d.stamp { return .Conflict }
+            if stamp == std.hash.xxh64(data.view_of(), 0) { return .Done(stamp) }
+            if !history.is_empty() {
+                vault.history.remember(vault.history.folder(history, root, rel), now.view_of())?
+                // An agent may have saved again while the snapshot was written.
+                let latest = std.sys.Fs.read_regular_bounded(full, vault.index.MAX_NOTE_BYTES)?
+                if std.hash.xxh64(latest.view_of(), 0) != stamp { return .Conflict }
+            }
+        }
         std.sys.Fs.write_atomic(full, data.view_of())?
         .Done(std.hash.xxh64(data.view_of(), 0))
     } catch { std.sys.IoError { kind, path } => .Failed(why(std.sys.IoError { kind, path })) }

@@ -79,6 +79,7 @@ pub enum Msg {
     SetMode { mode: Mode }
     ToggleMode
     Save
+    History { offset: u64 }
     ToggleSide
     ToggleInfo
     ShowSide { side: Side }
@@ -158,7 +159,9 @@ pub enum Job {
     PickFolder
     Load { root: str }
     Read { path: str, fresh: bool, line: Option<u32>, visit: bool, part: str }
-    Save { path: str, force: bool }
+    Save { path: str, expected: Option<u64> }
+    History { path: str, offset: u64 }
+    Restore { path: str, id: u64, expected: u64, snapshot: u64 }
     /// A save nobody asked for: it says nothing, and never opens a dialog.
     Autosave { path: str }
     /// Close the tab of `path` if its text reached the disk.
@@ -168,7 +171,7 @@ pub enum Job {
     MakeFolder { path: str }
     MoveFolder { from: str, to: str }
     TrashFolder { path: str }
-    Reload { path: str }
+    Reload { path: str, expected: u64 }
     Picture { path: str }
     /// Read the folder again and only change what is on screen if something changed there.
     Refresh
@@ -197,7 +200,8 @@ pub enum Dialog {
     /// Unsaved text in tab `path`, or in several tabs when the window is closing.
     Unsaved { path: Option<str> }
     /// `path` changed on disk since it was opened.
-    Conflict { path: str }
+    Conflict { review: Review }
+    History { review: Review }
     /// Asking before `path` goes to the trash.
     Delete { path: str }
     DeleteFolder { path: str }
@@ -280,6 +284,7 @@ pub struct State {
     pub w: f32 = 1280.0
     pub h: f32 = 800.0
     pub root: str = ""
+    pub history: str = ""
     pub loading: bool = false
     pub ix: vault.index.Index = vault.index.build([], [])
     /// Grows whenever `ix` changes.
@@ -1270,7 +1275,10 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Save => if !s.tabs.is_empty() {
             let i = s.active
-            if s.tabs[i].dirty { s.jobs.push(.Save { path: s.tabs[i].path.clone(), force: false }) }
+            if s.tabs[i].dirty { s.jobs.push(.Save { path: s.tabs[i].path.clone(), expected: .None }) }
+        }
+        .History(offset) => if !s.tabs.is_empty() {
+            s.jobs.push(.History { path: s.active_path(), offset })
         }
         .ToggleSide => s.side_open = !s.side_open
         .ToggleInfo => s.info_open = !s.info_open
@@ -1514,6 +1522,7 @@ priv fn State.app_commands(s: State) -> Vec<(str, str, str)> {
         out.push(("rename", "Rename or move this note", "F2"))
         out.push(("delete", "Delete this note", ""))
         out.push(("save", "Save now", "Ctrl+S"))
+        out.push(("history", "Note history and recovery", ""))
         out.push(("close", "Close this tab", "Ctrl+W"))
     }
     if !s.closed.is_empty() { out.push(("reopen", "Reopen the closed tab", "Ctrl+Shift+T")) }
@@ -1543,6 +1552,7 @@ priv fn command_msg(id: str) -> Msg {
         "rename" => .Rename
         "delete" => .Delete
         "save" => .Save
+        "history" => .History(0)
         "close" => .CloseActive
         "reopen" => .Reopen
         "theme" => .ToggleTheme
@@ -1815,21 +1825,24 @@ priv fn State.answer(mut s: State, choice: Choice) {
     let was = std.mem.replace(mut s.dialog, .None)
     match was {
         .Unsaved(.Some(path)) => {
-            if choice == .Save { s.jobs.push(.Save { path: path.clone(), force: false }) }
+            if choice == .Save { s.jobs.push(.Save { path: path.clone(), expected: .None }) }
             else if choice == .Discard && s.tab_of(path) is .Some(i) { s.close_tab(i) }
         }
         .Unsaved(.None) => {
             if choice == .Save {
-                for i in 0..s.tabs.len() { if s.tabs[i].dirty { s.jobs.push(.Save { path: s.tabs[i].path.clone(), force: false }) } }
+                for i in 0..s.tabs.len() { if s.tabs[i].dirty { s.jobs.push(.Save { path: s.tabs[i].path.clone(), expected: .None }) } }
                 s.jobs.push(.Quit)
             } else if choice == .Discard {
                 for i in 0..s.tabs.len() { s.tabs[i].dirty = false }
                 s.jobs.push(.Quit)
             }
         }
-        .Conflict(path) => {
-            if choice == .Overwrite { s.jobs.push(.Save { path: path.clone(), force: true }) }
-            else if choice == .Reload { s.jobs.push(.Reload(path.clone())) }
+        .Conflict(r) => {
+            if choice == .Overwrite { s.jobs.push(.Save { path: r.path.clone(), expected: .Some(r.right_stamp) }) }
+            else if choice == .Reload { s.jobs.push(.Reload { path: r.path.clone(), expected: r.right_stamp }) }
+        }
+        .History(r) => if choice == .Save {
+            s.jobs.push(.Restore { path: r.path.clone(), id: r.id, expected: r.left_stamp, snapshot: r.right_stamp })
         }
         .DeleteFolder(path) => if choice == .Delete {
             s.autosave()

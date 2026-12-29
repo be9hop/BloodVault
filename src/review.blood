@@ -1,0 +1,43 @@
+/// A bounded side-by-side excerpt centered on the first differing line.
+namespace vault.app
+
+pub struct Review {
+    pub path: str
+    pub left_stamp: u64
+    pub right_stamp: u64
+    pub line: u64
+    pub left: Vec<str>
+    pub right: Vec<str>
+    pub when: str = ""
+    pub id: u64 = 0
+    pub offset: u64 = 0
+    pub count: u64 = 0
+}
+
+priv fn excerpt(text: str, start: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let i = start
+    while i < text.len() && lines.len() < 5 {
+        let end = std.bytes.find_byte(text, i, text.len(), '\n')
+        let stop = std.text.floor_char_boundary(text, std.num.min(end, i + 256))
+        lines.push(text[i..stop].clone())
+        i = end + 1
+    }
+    lines
+}
+
+pub fn review(tab: Tab, other: vault.disk.Doc) -> Review {
+    let a = tab.buf.text
+    let b = other.text
+    let at: u64 = 0
+    let line: u64 = 1
+    let start: u64 = 0
+    while at < a.len() && at < b.len() && a.byte(at) == b.byte(at) {
+        if a.byte(at) == '\n' { line += 1; start = at + 1 }
+        at += 1
+    }
+    // A long shared beginning can otherwise push the change off the card.
+    if at > start + 16 { start = std.text.floor_char_boundary(a, at - 16) }
+    Review { path: tab.path.clone(), left_stamp: tab.stamp, right_stamp: other.stamp,
+        line, left: excerpt(a, start), right: excerpt(b, start) }
+}

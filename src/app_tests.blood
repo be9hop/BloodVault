@@ -1018,3 +1018,65 @@ test "moving a competing picture preserves the original short link target" {
         assert get(root, "Home.md")? == "![[old/pic.png]]"
     }
 }
+
+test "reviewed conflicts are rechecked and both choices have history" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        let root = "$base/Notes"
+        let s = start(root)?
+        s.history = "$base/history"
+        let dir = vault.history.folder(s.history, root, "Home.md")
+        send(mut s, .SetMode(.Write))
+        send(mut s, .Edit(.Insert("mine ")))
+        put(root, "Home.md", "agent one")?
+        send(mut s, .Save)
+        if s.dialog is .Conflict(r) {
+            assert r.left[0].starts_with("mine ") && r.right[0] == "agent one"
+        } else { std.r#test.fail_msg("expected comparison") }
+        put(root, "Home.md", "agent two")?
+        send(mut s, .Answer(.Overwrite))
+        assert s.dialog is .Conflict(_) && get(root, "Home.md")? == "agent two"
+        send(mut s, .Answer(.Overwrite))
+        assert vault.history.read(dir, 1)?.text == "agent two"
+        assert get(root, "Home.md")?.starts_with("mine ")
+        send(mut s, .Edit(.Insert("local edit")))
+        put(root, "Home.md", "agent three")?
+        send(mut s, .Save)
+        put(root, "Home.md", "agent four")?
+        send(mut s, .Answer(.Reload))
+        assert s.dialog is .Conflict(_) && s.tabs[0].dirty
+        send(mut s, .Answer(.Reload))
+        assert vault.history.read(dir, 2)?.text.contains("local edit")
+        assert s.tabs[0].buf.text == "agent four"
+    }
+}
+
+test "history snapshots external changes and restores exact bytes only after confirmation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        let root = "$base/Notes"
+        let s = start(root)?
+        s.history = "$base/history"
+        send(mut s, .Open { path: "crlf.md", fresh: false, line: .None })
+        put(root, "crlf.md", "one\ntwo changed\n")?
+        send(mut s, .Refresh)
+        send(mut s, .History(0))
+        if s.dialog is .History(r) {
+            assert r.count == 1 && r.line == 2 && r.right[0] == "two"
+        } else { std.r#test.fail_msg("missing version") }
+        send(mut s, .Answer(.Cancel))
+        assert get(root, "crlf.md")? == "one\ntwo changed\n"
+        send(mut s, .History(0))
+        send(mut s, .Answer(.Save))
+        assert get(root, "crlf.md")? == "one\r\ntwo\r\n"
+        assert s.tabs[0].crlf && !s.tabs[0].dirty
+        send(mut s, .History(0))
+        put(root, "crlf.md", "newer")?
+        send(mut s, .Answer(.Save))
+        assert get(root, "crlf.md")? == "newer" && s.note_bad
+    }
+}

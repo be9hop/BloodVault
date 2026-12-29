@@ -158,3 +158,18 @@ test "case-only folder renames keep the contents and refuse a different director
         assert std.sys.Fs.exists("$root/Work/Plan.md")?
     }
 }
+
+test "local history keeps the last twenty snapshots per vault and path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        let dir = vault.history.folder(base, "a", "Home.md")
+        for i in 0..23u64 { vault.history.remember(dir, "$i")? }
+        let ids = vault.history.versions(dir)?
+        assert ids.len() == 20 && ids[0] == 23 && ids[19] == 4
+        assert vault.history.read(dir, ids[0])?.text == "22"
+        assert vault.history.versions(vault.history.folder(base, "b", "Home.md"))?.is_empty()
+        assert vault.history.versions(vault.history.folder(base, "a", "work/Home.md"))?.is_empty()
+    }
+}

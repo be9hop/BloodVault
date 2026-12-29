@@ -465,3 +465,21 @@ test "Mac Command moves by line and document, Option moves and deletes by word" 
         assert d.s.tabs[0].buf.caret == 0
     }
 }
+
+test "the command palette opens history and Escape dismisses the comparison without writing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        let d = open("$base/Notes")?
+        d.s.history = "$base/history"
+        let dir = vault.history.folder(d.s.history, d.s.root, "Home.md")
+        vault.history.remember(dir, "previous")?
+        press(mut d, .Char('p'), CTRL)
+        write(mut d, "note history")
+        press(mut d, .Enter)
+        assert d.s.dialog is .History(_)
+        press(mut d, .Escape)
+        assert d.s.dialog is .None && d.s.tabs[0].buf.text.starts_with("- [ ]")
+    }
+}
