@@ -11,7 +11,7 @@ pub struct Queue {
     poll_at: u64 = 0
 }
 
-pub enum Operation { Load, Refresh, Picture { path: str }, Poll }
+pub enum Operation { Load, Refresh, Picture { path: str }, Recall { query: str, context: str }, Poll }
 pub struct Request {
     root: str
     op: Operation
@@ -32,6 +32,7 @@ pub enum Reply {
     Failed { why: str }
     Image { pixels: Pixels }
     Events { changed: bool }
+    Memories { result: vault.memory.Result, ms: f64 }
     Note { parsed: vault.index.Note, doc: vault.disk.Doc }
 }
 
@@ -55,14 +56,23 @@ priv fn Queue.next(mut q: Queue, s: vault.app.State, poll: bool) -> Option<Reque
         return .Some(Request { root: s.root.clone(), op: .Refresh, rev: s.ix_rev })
     }
     if poll { return .Some(Request { root: s.root.clone(), op: .Poll, rev: s.ix_rev }) }
+    if s.memories && s.asking && s.palette is .Some(query) {
+        return .Some(Request { root: s.root.clone(), op: .Recall { query: query.clone(), context: s.context_path.clone() }, rev: s.ix_rev })
+    }
     if q.pictures.try_remove(0) is .Some(path) {
         return .Some(Request { root: s.root.clone(), op: .Picture(path.clone()), rev: s.pic_epoch })
     }
     .None
 }
 
-priv fn execute(req: Request) -> Reply needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn execute(req: Request) -> Reply needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, vault.memory.Model } {
     match req.op {
+        .Recall { query, context } => {
+            let timer = std.time.Timer.start()
+            let got = vault.disk.load(req.root) catch { _ => return .Failed("Could not read saved notes") }
+            let result = vault.memory.recall(got.index, query, context)
+            .Memories { result: move result, ms: timer.elapsed_ns().to_f64() / 1.0e6 }
+        }
         .Picture(path) => .Image(decode(req.root, path))
         .Poll => .Events(false)
         _ => {
@@ -88,7 +98,18 @@ priv fn accept(mut s: vault.app.State, host: u64, mut q: Queue, req: Request, mo
             return
         }
     } else if req.root != s.root { return }
+    if req.op is .Recall { query, context } {
+        if !s.memories || !s.asking || s.palette != .Some(query.clone()) || s.context_path != context { return }
+        s.reset_recall()
+        if req.rev != s.ix_rev { s.memory_hint = "Notes changed. Press Enter to search again"; return }
+        if reply is .Failed(why) { s.memory_hint = why.clone(); return }
+    }
     match move reply {
+        .Memories { result, ms } => {
+            s.search_ms = .Some(ms)
+            s.recalled = move result
+            s.memory_hint = "No relevant passages. Try different keywords."
+        }
         .Index(got) => {
             // A local write overtook the scan. Retry against the new disk state.
             if req.root == s.root && req.rev != s.ix_rev {
@@ -133,7 +154,7 @@ priv fn drain(mut s: vault.app.State, host: u64, mut q: Queue) -> bool needs { s
 }
 
 /// Deterministic driver for headless callers.
-pub fn run(mut s: vault.app.State, host: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js } {
+pub fn run(mut s: vault.app.State, host: u64) -> bool needs { vault.memory.Model, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js } {
     let q = Queue {}
     let dirty = drain(mut s, host, mut q)
     while q.next(s, false) is .Some(req) {
@@ -188,7 +209,7 @@ priv fn changes(root: str, events: Vec<watch.Event>) -> Reply needs { std.sys.Fs
 
 /// Attach before the first scan so changes during indexing are observable.
 /// A failed or partial watch falls back to periodic scans.
-priv fn serve(first: Request, inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Reply>) -> Option<Request> needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn serve(first: Request, inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Reply>) -> Option<Request> needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, vault.memory.Model } fails { std.sys.IoError } {
     let w = watch.Watch.open(watch.Config { ignore: [".git", ".trash", "node_modules"], coalesce_ms: 100, gitignore: false })?
     defer watch.Watch.close(move w)
     let attached = w.attach(first.root).is_some()
@@ -213,7 +234,7 @@ priv fn serve(first: Request, inbox: std.sync.Channel<Request>, outbox: std.sync
     }
 }
 
-pub fn worker(inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Reply>) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn worker(inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Reply>) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, vault.memory.Model } {
     let req = inbox.recv() catch { _ => return }
     let retry = std.sys.Clock.now()
     loop {

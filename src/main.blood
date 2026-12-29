@@ -1,7 +1,7 @@
 /// BloodVault: `bloodvault [FOLDER]` opens a window, `bloodvault --bench FOLDER` measures without one.
 namespace vault
 
-priv const VERSION: str = "0.9.0"
+priv const VERSION: str = "0.10.0"
 priv const USAGE: str = "usage: bloodvault [FOLDER]\n       bloodvault --bench FOLDER [QUERY ...]\n       bloodvault --mcp FOLDER\n       bloodvault --mcp-propose FOLDER\n       bloodvault --version\n"
 
 @derive(Copy, Eq, Show)
@@ -26,7 +26,7 @@ priv fn shell(s: vault.app.State, mut sh: ui.app.Shell<Win, vault.app.Msg>) {
     sh.on_change { info => .Window { w: info.w, h: info.h } }
 }
 
-priv fn window(root: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js, vault.work.Mac } {
+priv fn window(root: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js, vault.work.Mac, vault.memory.Model } {
     let inbox = std.sync.Channel.new<vault.work.Request>(1)
     let outbox = std.sync.Channel.new<vault.work.Reply>(1)
     defer std.sync.Channel.release(move inbox)
@@ -183,7 +183,7 @@ pub fn parse(args: Vec<str>) -> Command {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.memory.Model } {
         match parse(std.os.args()) {
             .Version => { say("bloodvault $VERSION\n"); 0 }
             .Help => { say(USAGE); 0 }

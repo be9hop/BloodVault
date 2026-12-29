@@ -316,7 +316,7 @@ priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64, mut q: Q
         }
         .Copy(text) => if !ui.engine.host_clipboard_write(host, text) { s.say("The clipboard is busy, nothing was copied", true) }
         .Paste => if ui.engine.host_clipboard_read(host) is .Some(text) { s.paste(text) }
-        .Search => search(mut s)
+        .Search => if s.memories { s.reset_recall() } else { search(mut s) }
         .Quit => if s.dirty_tabs() == 0 { s.done = true }
             else if s.dialog is .None { s.dialog = .Unsaved(.None) }
     }

@@ -8,6 +8,10 @@ priv struct Query { query: str }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct Recall { query: str, context_path: str = "", limit: u64 = 8 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct Note { path: str, section: Option<str> = .None }
 
 @derive(std.Json)
@@ -38,6 +42,8 @@ priv fn tool(name: str, description: str, schema: str, readonly: bool = true) ->
 
 priv fn catalog(proposals: bool) -> mcp.Catalog fails { mcp.Error } {
     let tools: Vec<mcp.Tool> = [
+        tool("recall_memories", "Retrieve saved passages by meaning and keywords, with one-based lines and source paths. Optional #tags filter notes. An exact context_path boosts linked notes and excludes itself. Scores are relative, not probabilities.",
+            r#"{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":512},"context_path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":12}},"required":["query"],"additionalProperties":false}"#)?,
         tool("search_notes", "Search note names, text and tags. Returns paths and matching lines.",
             r#"{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":512}},"required":["query"],"additionalProperties":false}"#)?,
         tool("read_note", "Read an exact vault-relative .md path. Optionally specify a heading or ^block.",
@@ -120,7 +126,7 @@ priv fn lookup(ix: vault.index.Index, call: mcp.Tool.Call) -> mcp.Tool.Result {
 
 /// Re-read between requests so external edits are visible even without a GUI.
 /// Stop serving a path if the original directory has been replaced.
-priv fn handle(root: str, identity: std.sys.FileId, history: str, client: str, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn handle(root: str, identity: std.sys.FileId, history: str, client: str, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, vault.memory.Model } {
     let info = std.sys.Fs.stat(root) catch { _ => return .error("Vault unavailable") }
     if info.kind != .Dir || info.file_id() != .Some(identity) { return .error("Vault folder changed. Restart the server") }
     if !history.is_empty() && call.name == "proposal_status" {
@@ -130,6 +136,14 @@ priv fn handle(root: str, identity: std.sys.FileId, history: str, client: str, c
         return mcp.Tool.Result.text(std.json.encode(Status { id: args.id.clone(), status: r.status.clone() }))
     }
     let got = vault.disk.load(root) catch { _ => return .error("Could not read this vault") }
+    if call.name == "recall_memories" {
+        let args = call.decode<Recall>() catch { _ => return .error("Expected query and optional context_path and limit") }
+        if args.query.len() > 512 || vault.search.parse(args.query).terms.is_empty() || args.limit < 1 || args.limit > 12 {
+            return .error("Use up to 512 bytes of query text and a limit from 1 to 12")
+        }
+        if !args.context_path.is_empty() && exact(got.index, args.context_path).is_none() { return .error("Context note not found") }
+        return mcp.Tool.Result.text(std.json.encode(vault.memory.recall(got.index, args.query, args.context_path, args.limit)))
+    }
     if !history.is_empty() && call.name == "propose_change" {
         let args = call.decode<Change>() catch { _ => return .error("Expected action, path, text and optional before") }
         match vault.approvals.submit(history, root, got.index, client, args.action, args.path, args.before, args.text) {
@@ -140,7 +154,7 @@ priv fn handle(root: str, identity: std.sys.FileId, history: str, client: str, c
     lookup(got.index, call)
 }
 
-pub fn serve(folder: str, version: str, history: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn serve(folder: str, version: str, history: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, vault.memory.Model } {
     try {
         let root = vault.work.tidy(std.sys.Fs.resolve(folder)?)
         let info = std.sys.Fs.stat(root)?

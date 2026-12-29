@@ -121,6 +121,7 @@ So far the one tried with its real released code is [Sort and Permute lines](htt
 | Key | Action |
 | :--- | :--- |
 | `Ctrl+O`, `Ctrl+K` | Open or search a note |
+| `Ctrl+Shift+M` | Search saved memories by meaning |
 | `Ctrl+P` | Commands of the app and of your plugins |
 | `Ctrl+T`, `Ctrl+Shift+T` | Open in a new tab, reopen the closed one |
 | `Ctrl+Tab`, `Ctrl+1` to `Ctrl+9`, `Ctrl+W` | Next tab, pick a tab (9 is the last), close it |
@@ -175,6 +176,18 @@ If another process edits your unsaved note, automatic saving pauses. Press `Cmd+
 
 History keeps up to 20 unencrypted snapshots per vault and note path. On macOS the default location is `~/.local/state/BloodVault/history` (or under `XDG_STATE_HOME` if set). BloodVault saves the version it replaces and the previous text of an open, unedited note when it reloads an external change. It cannot record every write by another program. History stays at the original path key after a rename or delete. Keep a separate backup.
 
+## Local memory search
+
+Press `Cmd+Shift+M` on Mac or choose **Search memories by meaning** from the command palette. Type a question, optionally including a tag such as `#work`, and press Enter. Use the arrow keys and Enter to open a source at the cited line. `Cmd+Enter` opens it in a new tab. A search with no matches never creates a note. Normal `Cmd+O` search is unchanged.
+
+**Find related notes** starts a search from the saved title and first non-heading line of the active note. It omits that note and gives more weight to notes linked in either direction. Edit the query to narrow the results. Only saved text is searched.
+
+On Mac the app uses Apple's installed English word embeddings for passage similarity and its sentence embeddings, when available, to rerank up to 32 candidates. Exact terms, titles and aliases also count. Tags filter the results, including nested tags. Long lines are split into overlapping UTF-8 spans. The snippets skip leading frontmatter and fenced code. Use normal search to find code or exact strings.
+
+Search runs locally on demand. It reads the saved vault in the background and discards the model vectors after each request. It does not download a model, call a hosted AI service or maintain a separate vector database. Each result quotes a passage from a saved note. Check the source before acting on a match. Specific topics usually work better than vague questions.
+
+The palette shows **Keywords only** on Windows and Linux or when the Mac word model cannot represent a query. **Partial semantic + keywords** means some passages exceeded the per-note embedding budget. Keyword matching still covers the remaining passages.
+
 ## Local agent access
 
 The optional MCP server uses standard input and output. It requires an explicit vault directory and either `--mcp` for read-only access or `--mcp-propose` for reviewed changes. It runs independently of the desktop app and opens no listening port.
@@ -196,12 +209,23 @@ Choose a vault you are comfortable sharing with the connected client and its AI 
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
+| `recall_memories` | `query`, optional `context_path` and `limit` | Ranked source passages with path, heading, line, match reason and relative score |
 | `search_notes` | `query` | Ranked name, text and tag matches |
 | `read_note` | `path`, optional `section` | Markdown by exact relative path such as `Projects/Plan.md`, optionally scoped to a heading or `^block` |
 | `get_backlinks` | `path` | Notes linking to that exact path |
 | `get_tasks` | None | Open Markdown checkboxes |
 
-These four tools are read-only. Each read rebuilds the index from saved files to pick up external edits. Listing results include up to 40 entries with one-based line numbers and excerpts of up to 512 bytes. Reads are limited to 64 KiB per selection. Use a heading or block for larger notes. Test the protocol against a disposable vault with `python3 tools/test_mcp.py dist/BloodVault.app/Contents/MacOS/BloodVault`.
+These five tools are read-only. Each read rebuilds the index from saved files to pick up external edits. Search, backlink and task lists include up to 40 entries with one-based line numbers and excerpts of up to 512 bytes. Reads are limited to 64 KiB per selection. Use a heading or block for larger notes. Test the protocol against a disposable vault with `python3 tools/test_mcp.py dist/BloodVault.app/Contents/MacOS/BloodVault`.
+
+### Retrieve memories from an agent
+
+Call `recall_memories` with a question or keywords up to 512 UTF-8 bytes. For example, to prioritize work notes linked to a project, use the following arguments.
+
+```json
+{"query":"Which database stores customer accounts? #work","context_path":"Projects/Plan.md","limit":5}
+```
+
+The optional context path must match an indexed note exactly. It excludes that note and boosts linked matches. The default limit is eight, with one result per note and a maximum of twelve. Each item includes a one-based source line. Scores indicate relative rank within the query. Use `read_note` to verify the surrounding text. The response reports `mode` (`hybrid` or `keywords`), `partial_embeddings` and `truncated` when a ranking or return limit applies. A connected MCP client receives the returned passages and may share them with its provider.
 
 ### Review proposed changes
 

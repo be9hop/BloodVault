@@ -18,7 +18,7 @@ priv fn paint(s: vault.app.State, mut v: ui.View<vault.app.Msg>) { vault.view.dr
 priv fn editor() -> ui.Id { ui.key("root").child("frame").child("main").child("center").child("panes").child("editor") }
 
 /// Runs queued jobs and draws, as the window loop does between events.
-priv fn settle(mut d: Desk) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js } {
+priv fn settle(mut d: Desk) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js, vault.memory.Model } {
     for _ in 0..3 {
         provide { vault.page.Metrics.Grid } {
             let _ = vault.work.run(mut d.s, 0)
@@ -30,7 +30,7 @@ priv fn settle(mut d: Desk) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.
     }
 }
 
-priv fn click(mut d: Desk, x: f32, y: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js } {
+priv fn click(mut d: Desk, x: f32, y: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js, vault.memory.Model } {
     d.w.input_with(mut d.s, .Move { x, y }, paint, on)
     d.w.input_with(mut d.s, .Down { x, y }, paint, on)
     settle(mut d)
@@ -38,12 +38,12 @@ priv fn click(mut d: Desk, x: f32, y: f32) needs { std.sys.Fs, std.sys.Env, std.
     settle(mut d)
 }
 
-priv fn press(mut d: Desk, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js } {
+priv fn press(mut d: Desk, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js, vault.memory.Model } {
     d.w.input_with(mut d.s, .Key { key, mods }, paint, on)
     settle(mut d)
 }
 
-priv fn write(mut d: Desk, text: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js } {
+priv fn write(mut d: Desk, text: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js, vault.memory.Model } {
     d.w.input_with(mut d.s, .Commit { text: text.clone() }, paint, on)
     settle(mut d)
 }
@@ -54,7 +54,7 @@ priv fn put(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys
     std.sys.Fs.write(full, std.bytes.of_str(text))?
 }
 
-priv fn open(root: str) -> Desk needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js } fails { std.sys.IoError } {
+priv fn open(root: str) -> Desk needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, std.sys.Process, vault.plugins.Js, vault.memory.Model } fails { std.sys.IoError } {
     put(root, "Home.md", "- [ ] one task\n\nGo to [[Plan]].\n\n#start\n")?
     put(root, "work/Plan.md", "# Plan\n\nBack to [[Home]] for the walrus.\n")?
     put(root, "Zeta.md", "A long note\n\n".repeat(200))?
@@ -71,7 +71,7 @@ priv const CTRL: ui.Mods = ui.Mods { cmd: true }
 priv const ALT: ui.Mods = ui.Mods { opt: true }
 
 test "every button in the window does its job" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js, vault.memory.Model } {
         let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = open(tmp.path())?
@@ -159,7 +159,7 @@ test "every button in the window does its job" {
 }
 
 test "links and task boxes in the preview take the pointer" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js, vault.memory.Model } {
         let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = open(tmp.path())?
@@ -177,7 +177,7 @@ test "links and task boxes in the preview take the pointer" {
 }
 
 test "the keyboard alone finds, opens, edits and saves" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js, vault.memory.Model } {
         let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
@@ -222,7 +222,7 @@ test "the keyboard alone finds, opens, edits and saves" {
 }
 
 test "the wheel scrolls the file list and the backlinks" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js, vault.memory.Model } {
         let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         for i in 0..60 { put(tmp.path(), "Note $i.md", "See [[Home]].\n")? }
@@ -240,7 +240,7 @@ test "the wheel scrolls the file list and the backlinks" {
 }
 
 test "the wheel works over links and search results" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js, vault.memory.Model } {
         let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         put(tmp.path(), "Links.md", "[[Home]] [[Home]] [[Home]] [[Home]] [[Home]] [[Home]] [[Home]] [[Home]] [[Home]] [[Home]] [[Home]] [[Home]]\n\n".repeat(60))?
@@ -267,7 +267,7 @@ test "the wheel works over links and search results" {
 }
 
 test "the wheel scrolls the pane under the pointer" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js, vault.memory.Model } {
         let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = open(tmp.path())?
@@ -286,7 +286,7 @@ test "the wheel scrolls the pane under the pointer" {
 }
 
 test "the list under [[ takes the keyboard and the mouse" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js, vault.memory.Model } {
         let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = open(tmp.path())?
@@ -316,7 +316,7 @@ test "the list under [[ takes the keyboard and the mouse" {
 }
 
 test "dragging over the reading view picks text" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js, vault.memory.Model } {
         let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = open(tmp.path())?
@@ -346,7 +346,7 @@ test "dragging over the reading view picks text" {
 }
 
 test "the editor shows the note formatted and opens the block that is clicked" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js, vault.memory.Model } {
         let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = open(tmp.path())?
@@ -387,7 +387,7 @@ test "the editor shows the note formatted and opens the block that is clicked" {
 }
 
 test "the task list opens from the window and its boxes can be clicked" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js, vault.memory.Model } {
         let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = open(tmp.path())?
@@ -405,7 +405,7 @@ test "the task list opens from the window and its boxes can be clicked" {
 }
 
 test "the keys for today's note and for templates work from the window" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js, vault.memory.Model } {
         let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         put(tmp.path(), "Templates/List.md", "- [ ] pack\n")?
@@ -424,7 +424,7 @@ test "the keys for today's note and for templates work from the window" {
 }
 
 test "sidebar controls create, rename and trash a folder" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js, vault.memory.Model } {
         let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = open(tmp.path())?
@@ -445,7 +445,7 @@ test "sidebar controls create, rename and trash a folder" {
 }
 
 test "Mac Command moves by line and document, Option moves and deletes by word" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js, vault.memory.Model } {
         let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = open(tmp.path())?
@@ -467,7 +467,7 @@ test "Mac Command moves by line and document, Option moves and deletes by word" 
 }
 
 test "the command palette opens history and Escape dismisses the comparison without writing" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js, vault.memory.Model } {
         let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = tmp.path().clone()
@@ -485,7 +485,7 @@ test "the command palette opens history and Escape dismisses the comparison with
 }
 
 test "AI review and activity are reachable from the palette and rejection leaves the note alone" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js, vault.memory.Model } {
         let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = open("${tmp.path()}/Notes")?
@@ -525,5 +525,30 @@ test "AI review and activity are reachable from the palette and rejection leaves
         click(mut d, approve.x + approve.w / 2.0, approve.y + approve.h / 2.0)
         assert d.s.pending == 0 && d.s.dialog is .None
         assert std.sys.Fs.read_text("${d.s.root}/Home.md")?.ends_with("\naccepted")
+    }
+}
+
+test "memory search opens the cited note and never creates a query as a note" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js, vault.memory.Model } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = open(tmp.path())?
+        press(mut d, .Char('m'), ui.Mods { cmd: true, shift: true })
+        assert d.s.memories && d.s.palette.is_some()
+        write(mut d, "walrus")
+        press(mut d, .Enter)
+        assert d.s.choices() > 0 && d.s.recalled.items[0].line == 3
+        press(mut d, .Enter)
+        assert d.s.active_path() == "work/Plan.md" && d.s.palette.is_none()
+        press(mut d, .Char('p'), CTRL)
+        write(mut d, "search memories")
+        press(mut d, .Enter)
+        write(mut d, "unmatched #missingtag")
+        press(mut d, .Enter)
+        assert d.s.memories && d.s.choices() == 0 && d.s.palette.is_some()
+        assert !std.sys.Fs.exists("${tmp.path()}/unmatched #missingtag.md")?
+        press(mut d, .Escape)
+        press(mut d, .Char('o'), CTRL)
+        assert !d.s.memories && d.s.palette.is_some()
     }
 }

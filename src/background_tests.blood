@@ -89,3 +89,21 @@ test "structural, ambiguous and linked events require a new snapshot" {
         }
     }
 }
+
+test "late memory results cannot replace a newer question or newer saved notes" {
+    provide { std.sys.Host, ui.WindowHost, vault.plugins.Js } {
+        let s = vault.app.State.new()
+        let q = Queue {}
+        s.root = "notes"
+        s.memories = true
+        s.asking = true
+        s.palette = .Some("new")
+        let req = Request { root: "notes", op: .Recall { query: "old", context: "" }, rev: s.ix_rev }
+        accept(mut s, 0, mut q, req, .Memories { result: vault.memory.Result {}, ms: 2.0 })
+        assert s.asking && s.search_ms.is_none()
+        s.palette = .Some("old")
+        s.ix_rev += 1
+        accept(mut s, 0, mut q, req, .Memories { result: vault.memory.Result {}, ms: 2.0 })
+        assert !s.asking && s.search_ms.is_none() && s.memory_hint.contains("changed")
+    }
+}

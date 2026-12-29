@@ -208,6 +208,7 @@ priv fn keys(s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
         return
     }
     v.key(.Char('o'), ctrl, .Palette)
+    v.key(.Char('m'), both, .Memories(false))
     v.key(.Char('t'), ctrl, .NewTab)
     v.key(.Char('t'), both, .Reopen)
     v.key(.Char('l'), ctrl, .ToggleTask)
@@ -1563,7 +1564,7 @@ priv fn palette(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
         let style = card(th, mut v)
         v.col("card", ui.Box { w: fixed(w), h: .Hug, style }) { mut v =>
             let plain = v.style(ui.Style { overlay: true, bg: .Some(rgb(th.surface)), color: .Some(rgb(th.text)), caret_ink: .Some(rgb(th.red)), pad: ui.Insets.xy(18.0, 12.0), font: ui.Font.sized(16.0, 0) })
-            v.field("query", if s.commanding { "Run a command" } else if s.inserting { "Search templates" } else { "Search names, text and #tags" }, query,ui.FieldSpec { w: .Fill, h: fixed(50.0), style: plain }, { move t => .Query(t) })
+            v.field("query", if s.commanding { "Run a command" } else if s.memories { "Ask about saved notes, optionally with #tags" } else if s.inserting { "Search templates" } else { "Search names, text and #tags" }, query,ui.FieldSpec { w: .Fill, h: fixed(50.0), style: plain }, { move t => .Query(t) })
             v.on_key(.Down, ui.Mods {}, .Step(1))
             v.on_key(.Up, ui.Mods {}, .Step(-1))
             v.on_key(.PageDown, ui.Mods {}, .Step(8))
@@ -1585,11 +1586,19 @@ priv fn palette(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
                 let label = if s.commanding && s.plugins.len() == 1 { "1 plugin here, type \"turn\" to switch it" }
                     else if s.commanding && !s.plugins.is_empty() { "${grouped(s.plugins.len())} plugins here, type \"turn\" to switch them" }
                     else if s.commanding { "${grouped(s.actions.len())} commands" }
+                    else if s.memories && s.search_ms.is_none() {
+                        if s.context_path.is_empty() { "Local memory search" } else { "Related notes" }
+                    }
+                    else if s.memories {
+                        let mode = if s.recalled.partial_embeddings { "Partial semantic + keywords" } else if s.recalled.mode == "hybrid" { "Semantic + keywords" } else { "Keywords only" }
+                        let more = if s.recalled.truncated { "+" } else { "" }
+                        "$mode · $n$more$took"
+                    }
                     else if s.inserting { "${grouped(s.results.total)} templates" }
                     else if query.trim().is_empty() { "${grouped(s.ix.len())} notes" }
                     else { "${grouped(s.results.total)} matches$took" }
                 put(mut v, label, 18.0, 16.0, 300.0, 12.0, 0, th.soft)
-                let help: str = if s.commanding { "Enter runs it" } else if s.inserting { "Enter inserts it at the cursor" } else { s.key_name("Enter opens, Ctrl+Enter in a new tab") }
+                let help: str = if s.memories && n == 0 { "Esc closes" } else if s.commanding { "Enter runs it" } else if s.inserting { "Enter inserts it at the cursor" } else { s.key_name("Enter opens, Ctrl+Enter in a new tab") }
                 let hw = v.measure_text(help, ui.Font.sized(12.0, 0))
                 put(mut v, help, w - 18.0 - hw, 16.0, hw, 12.0, 0, th.muted)
             }
@@ -1611,13 +1620,26 @@ priv fn wheel_steps(mut v: ui.View<vault.app.Msg>) {
 
 /// One result: the note, its folder and the line that matched.
 priv fn hit_row(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>, i: u64, w: f32) {
-    let h = s.results.hits[i]
-    let note = h.note.to_u64()
-    if note >= s.ix.len() { return }
     let on = i == s.sel
     let base = if on { press(th, 7.0, .Some(tint(th, th.red, 0.18))) } else { press(th, 7.0) }
     let style = v.style(over(base))
     v.row_ix(i, ui.Box { w: .Fill, h: fixed(vault.app.HIT_H), style }) { mut v =>
+        if s.memories {
+            let p = s.recalled.items[i]
+            let label = "${p.reason} · L${p.line}"
+            let side = v.measure_text(label, ui.Font.sized(12.0, 0))
+            let source = if p.heading.is_empty() { p.path.clone() } else { "${p.path}  ›  ${p.heading}" }
+            let name = fit(mut v, source, w - side - 44.0, 14.0, 1)
+            put(mut v, name, 14.0, 16.0, w - side - 42.0, 14.0, 1, th.text)
+            put(mut v, label, w - side - 14.0, 16.0, side, 12.0, 0, th.link)
+            let preview = p.text.replace("\r", "").replace("\n", " ")
+            let shown = fit(mut v, preview, w - 32.0, 12.5, 0)
+            put(mut v, shown, 14.0, 35.0, w - 28.0, 12.5, 0, th.soft)
+            return
+        }
+        let h = s.results.hits[i]
+        let note = h.note.to_u64()
+        if note >= s.ix.len() { return }
         let dir = vault.path.folder(s.ix.notes[note].path)
         let side = if dir.is_empty() { 0.0 } else { w * 0.34 }
         let name = fit(mut v, s.ix.notes[note].name, w - side - 36.0, 14.0, 1)
@@ -1691,6 +1713,12 @@ priv fn lit(th: Look, mut v: ui.View<vault.app.Msg>, text: str, terms: Vec<str>,
 }
 
 priv fn no_hits(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>, query: str, w: f32) {
+    if s.memories {
+        v.row("memory-hint", ui.Box { w: .Fill, h: fixed(40.0) }) { mut v =>
+            put(mut v, s.memory_hint, 14.0, 20.0, w - 32.0, 13.0, 0, th.soft)
+        }
+        return
+    }
     if query.trim().is_empty() { return }
     let style = v.style(over(press(th, 7.0, .Some(tint(th, th.red, 0.18)))))
     if s.new_name() is .Some(rel) {

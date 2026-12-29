@@ -92,6 +92,7 @@ pub enum Msg {
     ScrollTo { area: Area, part: f32 }
     ReadKey { by: f32 }
     Palette
+    Memories { related: bool }
     Query { text: str }
     Step { by: i64 }
     /// Move in, or take from, the list under `[[`.
@@ -340,6 +341,11 @@ pub struct State {
     pub inserting: bool = false
     /// The palette lists commands instead of notes.
     pub commanding: bool = false
+    pub memories: bool = false
+    pub asking: bool = false
+    pub context_path: str = ""
+    pub recalled: vault.memory.Result = vault.memory.Result {}
+    pub memory_hint: str = ""
     /// What is picked in the palette opens in a new tab.
     pub fresh: bool = false
     /// Notes whose tabs were closed, the last one at the end.
@@ -681,6 +687,10 @@ pub fn State.loaded(mut s: State, root: str, move got: vault.disk.Loaded) {
     s.palette = .None
     s.suggest = .None
     s.pending = 0
+    s.memories = false
+    s.asking = false
+    s.recalled = vault.memory.Result {}
+    s.context_path = ""
     s.root = root.clone()
     s.tabs.clear()
     s.places.clear()
@@ -1317,6 +1327,20 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .ReadKey(by) => if !s.tabs.is_empty() && s.tabs[s.active].mode == .Read && s.palette is .None && s.dialog is .None {
             s.scroll(.Read, by * s.panes().h)
         }
+        .Memories(related) => if s.dialog is .None && !s.loading && !s.root.is_empty() {
+            s.inserting = false
+            s.commanding = false
+            s.memories = true
+            s.fresh = false
+            s.context_path = if related { s.active_path() } else { "" }
+            s.palette = .Some("")
+            s.reset_recall()
+            if related && s.ix.find_path(s.context_path) is .Some(id) {
+                s.palette = .Some(vault.memory.seed(s.ix.notes[id.to_u64()]))
+                s.ask()
+            }
+            cmds.focus(query_id())
+        }
         .Palette => if s.palette is .Some(_) { s.palette = .None; s.focus_editor(mut cmds) } else if s.dialog is .None && !s.root.is_empty() {
             s.start_search(false, mut cmds)
         }
@@ -1340,6 +1364,7 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .Zoom(slot) => s.zoomed = .Some(slot)
         .Commands => if s.palette is .Some(_) && s.commanding { s.palette = .None; s.focus_editor(mut cmds) } else if s.dialog is .None && !s.root.is_empty() {
             s.inserting = false
+            s.memories = false
             s.commanding = true
             s.palette = .Some("")
             s.offer()
@@ -1348,7 +1373,7 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .Query(text) => {
             s.palette = .Some(text)
             s.sel = 0
-            if s.commanding { s.offer() } else { s.jobs.push(.Search) }
+            if s.memories { s.reset_recall() } else if s.commanding { s.offer() } else { s.jobs.push(.Search) }
         }
         .Step(by) => {
             let n = s.choices().to_i64()
@@ -1377,7 +1402,9 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.focus_editor(mut cmds)
                 update(mut s, next, mut cmds)
             }
-        } else if s.results.hits.is_empty() {
+        } else if s.memories && s.recalled.items.is_empty() {
+            if !s.asking { s.ask() }
+        } else if !s.memories && s.results.hits.is_empty() {
             if s.new_name() is .Some(rel) { s.palette = .None; s.jobs.push(.Create { path: rel, text: "" }) }
         } else { s.pick(s.sel, fresh) }
         .Escape => if s.leave_overlay() { s.focus_editor(mut cmds) }
@@ -1503,12 +1530,31 @@ priv fn State.scroll_to(mut s: State, area: Area, part: f32) {
 }
 
 /// How many rows the palette holds.
-pub fn State.choices(s: State) -> u64 { if s.commanding { s.actions.len() } else { s.results.hits.len() } }
+pub fn State.choices(s: State) -> u64 { if s.memories { s.recalled.items.len() } else if s.commanding { s.actions.len() } else { s.results.hits.len() } }
+
+pub fn State.reset_recall(mut s: State) {
+    s.recalled = vault.memory.Result {}
+    s.asking = false
+    s.search_ms = .None
+    s.sel = 0
+    s.memory_hint = "Press Enter to search saved notes"
+}
+
+priv fn State.ask(mut s: State) {
+    let query = s.palette ?? ""
+    if query.len() > 512 || vault.search.parse(query).terms.is_empty() {
+        s.memory_hint = "Enter a question or keywords up to 512 bytes"
+        return
+    }
+    s.asking = true
+    s.memory_hint = "Searching saved notes…"
+}
 
 /// Opens the list of notes. With `fresh`, what is picked gets a tab of its own.
 priv fn State.start_search(mut s: State, fresh: bool, mut cmds: ui.Cmds<Msg>) {
     s.inserting = false
     s.commanding = false
+    s.memories = false
     s.fresh = fresh
     s.palette = .Some("")
     s.sel = 0
@@ -1531,6 +1577,7 @@ pub fn State.key_name(s: State, key: str) -> str {
 priv fn State.app_commands(s: State) -> Vec<(str, str, str)> {
     let out: Vec<(str, str, str)> = [
         ("open", "Open or search a note", "Ctrl+O"),
+        ("memories", "Search memories by meaning", "Ctrl+Shift+M"),
         ("new-tab", "Open a note in a new tab", "Ctrl+T"),
         ("new", "New note", "Ctrl+N"),
         ("new-folder", "New folder", "Ctrl+Shift+N"),
@@ -1541,6 +1588,7 @@ priv fn State.app_commands(s: State) -> Vec<(str, str, str)> {
         ("graph", "Show the graph", "Ctrl+G"),
     ]
     if !s.tabs.is_empty() {
+        out.push(("related", "Find related notes", ""))
         out.push(("mode", "Switch between reading and editing", "Ctrl+E"))
         out.push(("split", "Show the source next to the result", ""))
         out.push(("task", "Check or uncheck the task", "Ctrl+L"))
@@ -1572,6 +1620,8 @@ priv fn State.app_commands(s: State) -> Vec<(str, str, str)> {
 priv fn command_msg(id: str) -> Msg {
     match id {
         "open" => .Palette
+        "memories" => .Memories(false)
+        "related" => .Memories(true)
         "new-tab" => .NewTab
         "new" => .NewNote
         "new-folder" => .NewFolder
@@ -1757,6 +1807,13 @@ pub fn State.take_plugin(mut s: State, ran: vault.plugins.Ran) {
 }
 
 priv fn State.pick(mut s: State, at: u64, fresh: bool) {
+    if s.memories {
+        if at >= s.recalled.items.len() { return }
+        let p = s.recalled.items[at]
+        let line = (p.line - 1).to_u32()
+        s.open(p.path.clone(), fresh, .Some(line), true)
+        return
+    }
     if at >= s.results.hits.len() { return }
     let h = s.results.hits[at]
     if h.note.to_u64() >= s.ix.len() { return }
@@ -1779,6 +1836,7 @@ priv fn State.start_templates(mut s: State) -> bool {
     s.tasks = .None
     s.inserting = true
     s.commanding = false
+    s.memories = false
     s.fresh = false
     s.palette = .Some("")
     s.sel = 0
@@ -1821,7 +1879,7 @@ pub fn State.insert_template(mut s: State, from: str, now: std.time.DateTime) {
 
 /// The note the palette offers to create when nothing matches.
 pub fn State.new_name(s: State) -> Option<str> {
-    if s.inserting || s.commanding { return .None }
+    if s.inserting || s.commanding || s.memories { return .None }
     let raw: str = s.palette ?? ""
     let q = raw.trim()
     if q.is_empty() || q.contains("#") || q.contains("\"") { return .None }

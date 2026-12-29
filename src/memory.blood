@@ -1,0 +1,221 @@
+/// Offline passage retrieval. One best passage per saved note, with source
+/// coordinates usable by both the editor and the MCP client.
+namespace vault.memory
+
+// One private handle per call, never shared across tasks.
+pub shareable extern service Model {
+    fn open(query: [u8]) -> u64 = "bv_memory_open"
+    fn score(handle: u64, text: [u8], rerank: i32) -> i32 = "bv_memory_score"
+    fn close(handle: u64) = "bv_memory_close"
+}
+
+@derive(std.Json)
+pub struct Passage {
+    pub path: str
+    pub line: u64
+    pub heading: str
+    pub text: str
+    pub reason: str
+    pub score: i64
+}
+
+@derive(std.Json)
+pub struct Result {
+    pub mode: str = "keywords"
+    pub items: Vec<Passage> = []
+    pub truncated: bool = false
+    pub partial_embeddings: bool = false
+}
+
+priv struct Candidate {
+    passage: Passage
+    similarity: i64
+    literal: i64
+    linked: bool
+}
+
+priv struct Query {
+    handle: u64
+    phrase: str
+    terms: Vec<str>
+    tags: Vec<str>
+}
+
+priv fn keywords(terms: Vec<str>) -> Vec<str> {
+    let skip: Vec<str> = ["a", "an", "the", "i", "my", "me", "our", "is", "am", "did", "do", "does", "we", "how", "what", "where", "when", "why", "which", "who", "was", "are", "about", "on", "in", "at", "and", "for", "from", "of", "to", "with", "have", "like", "get", "can", "should", "could", "would", "it", "this", "that"]
+    let out: Vec<str> = []
+    for t in terms {
+        let n = t.len()
+        while n > 0 && (t.byte(n - 1) == '?' || t.byte(n - 1) == ',' || t.byte(n - 1) == '.') { n -= 1 }
+        let term = t[0..n].clone()
+        if term.is_empty() || skip.contains(term) || out.contains(term) { continue }
+        out.push(move term)
+        if out.len() == 24 { break }
+    }
+    out
+}
+
+priv fn matches(n: vault.index.Note, tags: Vec<str>) -> bool {
+    for want in tags {
+        let found = false
+        for tag in n.tags {
+            if vault.search.tag_is(tag, want) { found = true; break }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn literal(q: Query, folded: str) -> i64 {
+    if folded.contains(q.phrase) { return 900 }
+    if q.terms.is_empty() { return 0 }
+    let count: i64 = 0
+    for t in q.terms { if folded.contains(t) { count += 1 } }
+    640 * count / q.terms.len().to_i64()
+}
+
+/// A matching heading alone says little. Include the first following
+/// paragraph, stopping before the next section or a fenced example.
+priv fn with_context(body: str, end: u64, title: str) -> str {
+    let text = title.clone()
+    let pos = end + 1
+    let started = false
+    while pos < body.len() && text.len() < 700 {
+        let next = std.bytes.find_byte(body, pos, body.len(), '\n')
+        let row = body[pos..next].trim()
+        if row.starts_with("#") || row.starts_with("~~~") || row.starts_with("```") { break }
+        if row.is_empty() && started { break }
+        if !row.is_empty() { started = true }
+        let stop = std.text.floor_char_boundary(body, std.num.min(next, pos + 699 - text.len()))
+        text.push("\n")
+        text.push(body[pos..stop])
+        pos = next + 1
+    }
+    text.trim().clone()
+}
+
+/// Bounded overlapping spans keep the tail of long lines searchable.
+priv fn best(q: Query, n: vault.index.Note, linked: bool, quota: u64, mut partial: bool) -> Option<Candidate> needs { Model } {
+    let left = quota
+    let body = n.text
+    let start = vault.scan.body_start(body)
+    let line = std.bytes.count_byte(body[0..start], '\n') + 1
+    let heading = ""
+    let title = literal(q, n.name_fold)
+    for alias in n.aliases { title = std.num.max(title, literal(q, vault.scan.fold(alias))) }
+    let winner: Option<Candidate> = .None
+    let high: i64 = -1
+    let fence: str = ""
+    while start < body.len() {
+        let end = std.bytes.find_byte(body, start, body.len(), '\n')
+        let raw = body[start..end].trim()
+        if raw.starts_with("~~~") || raw.starts_with("```") {
+            if fence.is_empty() { fence = raw[0..3].clone() }
+            else if raw.starts_with(fence) { fence = "" }
+        } else if fence.is_empty() && !raw.is_empty() {
+            let mark: u64 = 0
+            while mark < raw.len() && mark < 6 && raw.byte(mark) == '#' { mark += 1 }
+            let is_heading = mark > 0 && mark < raw.len() && raw.byte(mark) == ' '
+            if is_heading {
+                let stop = std.text.floor_char_boundary(raw, std.num.min(raw.len(), 160))
+                heading = raw[mark + 1..stop].trim().clone()
+            }
+            let at: u64 = 0
+            while at < raw.len() {
+                let stop = std.text.floor_char_boundary(raw, std.num.min(raw.len(), at + 420))
+                let text = raw[at..stop].clone()
+                let bonus = if is_heading { title } else { title * 3 / 4 }
+                let exact = std.num.max(literal(q, vault.scan.fold(text)), bonus)
+                let sim: i64 = 0
+                if q.handle != 0 {
+                    if left > 0 {
+                        sim = Model.score(q.handle, text, 0).to_i64()
+                        left -= 1
+                    } else { partial = true }
+                }
+                let score = exact + sim + if linked { 90 } else { 0 }
+                if score > high {
+                    high = score
+                    let reason = if exact > 0 { "keywords" } else { "semantic" }
+                    let excerpt = if is_heading && at == 0 && stop == raw.len() { with_context(body, end, text) } else { move text }
+                    let passage = Passage { path: n.path.clone(), line, heading: heading.clone(), text: move excerpt, reason, score }
+                    winner = .Some(Candidate { passage: move passage, similarity: sim, literal: exact, linked })
+                }
+                if stop == raw.len() { break }
+                at = std.text.floor_char_boundary(raw, stop - 64)
+            }
+        }
+        line += 1
+        start = end + 1
+    }
+    winner
+}
+
+priv fn ranked(ix: vault.index.Index, q: Query, context: u32, limit: u64) -> Result needs { Model } {
+    let out = Result {}
+    if q.handle != 0 { out.mode = "hybrid" }
+    let pool: Vec<Candidate> = []
+    // Distribute the vector budget by note so late paths can compete.
+    // Literal matches remain eligible even past a note's vector budget.
+    let quota = std.num.max(8u64, 200000 / std.num.max(1u64, ix.len()))
+    for i in 0..ix.notes.len() {
+        if i.to_u32() == context || !matches(ix.notes[i], q.tags) { continue }
+        let linked = context != vault.index.NONE && (ix.notes[i].to.contains(context) || ix.notes[context.to_u64()].to.contains(i.to_u32()))
+        if best(q, ix.notes[i], linked, quota, mut out.partial_embeddings) is .Some(c) && (c.literal > 0 || c.similarity >= 420) {
+            let candidate = c.clone()
+            if ix.notes[i].name_fold == q.phrase { candidate.passage.score += 500 }
+            pool.push(move candidate)
+        }
+    }
+    pool.sort_by { a,b =>
+        let by = b.passage.score.cmp(a.passage.score)
+        if by is .Equal { a.passage.path.cmp(b.passage.path) } else { by }
+    }
+    // The first pass uses word vectors. Only the strongest candidates pay
+    // for the contextual sentence model, never every line in the vault.
+    for i in 0..std.num.min(pool.len(), 32) {
+        let c = pool[i]
+        let sentence: i64 = if q.handle != 0 { Model.score(q.handle, c.passage.text, 1).to_i64() } else { 0 }
+        if c.literal == 0 && c.similarity < 560 && sentence < 430 { continue }
+        let p = c.passage.clone()
+        p.score += sentence / 2
+        if c.literal > 0 && c.similarity >= 500 { p.reason = "hybrid" }
+        if c.linked { p.reason.push(" + link") }
+        out.items.push(move p)
+    }
+    out.items.sort_by { a,b =>
+        let by = b.score.cmp(a.score)
+        if by is .Equal { a.path.cmp(b.path) } else { by }
+    }
+    if pool.len() > 32 { out.truncated = true }
+    while out.items.len() > limit { let _ = out.items.try_remove(out.items.len() - 1); out.truncated = true }
+    out
+}
+
+pub fn recall(ix: vault.index.Index, raw: str, context_path: str = "", limit: u64 = 8, semantic: bool = true) -> Result needs { Model } {
+    if raw.len() > 512 || limit == 0 || limit > 12 { return Result {} }
+    let parsed = vault.search.parse(raw)
+    let phrase = std.text.join(parsed.terms, " ")
+    if phrase.trim().is_empty() { return Result {} }
+    let context = if context_path.is_empty() { vault.index.NONE } else { ix.find_path(context_path) ?? return Result {} }
+    if context != vault.index.NONE && ix.notes[context.to_u64()].path != context_path { return Result {} }
+    let handle: u64 = if semantic { Model.open(phrase) } else { 0 }
+    defer Model.close(handle)
+    let q = Query { handle, phrase: move phrase, terms: keywords(parsed.terms), tags: parsed.tags.clone() }
+    ranked(ix, q, context, limit)
+}
+
+/// Seed related-note search from the saved title and first prose line.
+pub fn seed(note: vault.index.Note) -> str {
+    let start = vault.scan.body_start(note.text)
+    while start < note.text.len() {
+        let end = std.bytes.find_byte(note.text, start, note.text.len(), '\n')
+        let text = note.text[start..end].trim()
+        if !text.is_empty() && !text.starts_with("#") {
+            let stop = std.text.floor_char_boundary(text, std.num.min(text.len(), 220))
+            return "${note.name} ${text[0..stop]}"
+        }
+        start = end + 1
+    }
+    note.name.clone()
+}
