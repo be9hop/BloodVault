@@ -1,0 +1,54 @@
+namespace vault.agent
+
+test "lease expiry frees the task at the deadline without losing progress" {
+    let claim = Work { state: "claimed", owner: "worker-a", expires_at: 500, progress: "Batch 1" }
+    let renew = TaskUpdate { project: "store", key: "import", revision: "2", action: "renew", lease_seconds: 30 }
+    assert effective(claim, 499).state == "claimed"
+    assert next_work(claim, "worker-b", renew, 499).is_none()
+    assert next_work(claim, "worker-a", renew, 500).is_none()
+    if next_work(claim, "worker-a", renew, 499) is .Some(next) {
+        assert next.expires_at == 529 && next.progress == "Batch 1"
+    } else { std.r#test.fail_msg("active owner could not renew") }
+    let idle = effective(claim, 500)
+    assert idle.state == "available" && idle.owner.is_empty() && idle.expires_at == 0
+    assert idle.progress == "Batch 1"
+}
+
+test "directed handoffs expire and open handoffs are immediately available" {
+    let claim = Work { state: "claimed", owner: "worker-a", expires_at: 500, progress: "Batch 1" }
+    let change = TaskUpdate { project: "store", key: "import", revision: "2", action: "handoff", note: "Start at 2" }
+    if next_work(claim, "worker-a", change, 100) is .Some(w) {
+        assert w.state == "available" && w.owner.is_empty() && w.handoff == "Start at 2"
+    } else { std.r#test.fail_msg("open handoff failed") }
+    change.target = "worker-b"
+    if next_work(claim, "worker-a", change, 100) is .Some(w) {
+        assert w.state == "offered" && w.owner.is_empty() && w.target == "worker-b"
+        let expired = effective(w, 1000)
+        assert expired.state == "available" && expired.target.is_empty()
+        assert expired.handoff == "Start at 2" && expired.progress == "Batch 1"
+    } else { std.r#test.fail_msg("directed handoff failed") }
+}
+
+test "selection favors owned work then targeted handoffs then unclaimed tasks" {
+    let mine = example("mine", "Fix invoices", "task")
+    mine.work = .Some(Work { state: "claimed", owner: "a" })
+    let offer = example("offer", "Review updates", "task")
+    offer.work = .Some(Work { state: "offered", target: "a" })
+    let ready = example("ready", "Apply rates", "task")
+    ready.importance = "high"
+    let other = example("other", "Other work", "task")
+    other.work = .Some(Work { state: "claimed", owner: "b" })
+    let rows = [other, offer, ready, mine]
+    rows.sort_by { a,b => task_order(a, b, "a") }
+    assert rows[0].key == "mine" && rows[1].key == "offer" && rows[2].key == "ready" && rows[3].key == "other"
+}
+
+test "matching task descriptions wait only while work is reserved" {
+    let first = example("first", "Process orders", "task")
+    first.work = .Some(Work { state: "claimed", owner: "a" })
+    let second = example("second", " Process orders ", "task")
+    let rows: Vec<Entry> = [first, second]
+    defer_duplicates(mut rows)
+    assert task_work(rows[1]).waiting_for == "first" && bucket(rows[1], "b") == 3
+    assert task_work(rows[0]).state == "claimed"
+}

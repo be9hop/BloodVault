@@ -22,9 +22,10 @@ Build for agents first. Routine work should run through MCP with the desktop app
 [Connect a trusted agent](#local-agent-access) using `--mcp-agent` and an explicit vault. BloodVault sends workflow instructions when the client connects. The client must call the tools and may have its own approval settings. BloodVault never monitors conversations or runs an agent in the background.
 
 1. **Resume.** Use the [automatic session briefing](#automatic-session-memory) or call `start_session` with a stable project name and a short description of the current task in `query`. Check the latest handoff and open tasks. Use [ranked recall](#retrieve-memories-from-an-agent) for relevant source passages and verify important details with `read_note`.
-2. **Maintain memory.** Call `remember` when a decision changes, a durable preference emerges or a task starts or finishes. Reuse the same key. Keep entries concise and leave out secrets and raw conversations.
-3. **Consolidate.** [Merge duplicates](#consolidate-project-memory) and verify conflicting statements before retiring an outdated record.
-4. **Hand off.** Call `end_session` with progress, blockers and next steps. The next agent can resume without a manual recap.
+2. **Coordinate.** [Check the task board](#coordinate-agents-on-a-project), claim work before starting and report progress. Complete, release or hand off each claim before leaving.
+3. **Maintain memory.** Call `remember` when a decision changes, a durable preference emerges or you need to create a task. Reuse the same key. Keep entries concise and leave out secrets and raw conversations.
+4. **Consolidate.** [Merge duplicates](#consolidate-project-memory) and verify conflicting statements before retiring an outdated record.
+5. **Hand off.** Call `end_session` with progress, blockers and next steps. The next agent can resume without a manual recap.
 
 Agents can maintain these records without waiting for desktop approval. Changes to ordinary notes still go through [review](#review-proposed-changes).
 
@@ -244,7 +245,7 @@ In `--mcp-agent` mode, call `start_session` with one project. Add an optional `q
 {"project":"store","query":"How do we handle duplicate order imports?"}
 ```
 
-The briefing includes the latest handoff, an optional automatic checkpoint, up to five open tasks and five other memories, and up to three consolidation findings. The task and memory lists prioritize importance, then newest revision. For a chronological list use `project_context`. Read full entries with `project_context` if `truncated` is true. Check `skipped` for files that no longer match their local receipts.
+The briefing includes the latest handoff, an optional automatic checkpoint, up to five open tasks and five other memories, and up to three consolidation findings. The briefing includes the connection’s `worker_id` in MCP mode. Tasks prioritize owned work and incoming offers, then available work. Other memories prioritize importance and then newest revision. For a chronological list use `project_context`. Read full entries with `project_context` if `truncated` is true. Check `skipped` for files that no longer match their local receipts.
 
 Call `end_session` after substantial work. For an existing handoff, pass the exact `handoff.revision` from the briefing. Omit the revision on first use. A stale write fails so another agent's progress survives. Refresh the briefing and reconcile the changes before retrying.
 
@@ -266,6 +267,34 @@ The [local Codex hook example](docs/codex-hooks.example.json) works with the [Co
 - **UserPromptSubmit** optionally searches the configured project's active, verified memories on each prompt. The hook uses the first 512 UTF-8 bytes of trimmed prompt text, preserving whole characters. It returns up to three passages scoring at least 75% of the strongest shortlisted content score. The minimum score is 280 for keyword and hybrid matches and 900 for meaning alone. If there are no qualifying hits, the hook adds no context. The client and model receive the returned passages. Omit this event to keep retrieval on demand.
 - **Stop** and **SessionEnd** refresh `handoff/auto-checkpoint` with the ten most recent verified non-handoff entries, including task status, keys, times and revisions. Unchanged activity produces no extra version. An empty project produces no checkpoint.
 - The hook consumes an event of up to 1 MiB on standard input. BloodVault never stores the prompt, reads chat replies for context or opens transcripts. The automatic checkpoint records project activity already in BloodVault. Only the agent can supply a narrative of work, so it should still call `end_session`. Clients without hook support can call both session tools directly.
+
+### Coordinate agents on a project
+
+Use one `--mcp-agent` connection per worker. Workers must share a local vault and BloodVault state directory. Each connection gets a distinct `worker_id` even when two clients report the same name. A client that multiplexes agents over one connection shares one identity. IDs identify connections for coordination and provide no authentication. This is a local workflow for trusted agents.
+
+1. Call `task_board` with `{"project":"store"}` to see the current worker ID and open managed tasks. Reuse existing keys. If a task is missing, create it once with `remember`. Ordinary Markdown checkboxes remain available through `get_tasks` and cannot be claimed.
+2. Call `claim_task` with `{"project":"store"}` to resume owned work, accept an incoming handoff or take the next available task, in that order. Within each group, higher importance wins, followed by the oldest revision. To select a specific task, include `key` and optionally its `revision`. Wait for a response with your worker ID as `task.work.owner` before starting. `held` returns an existing claim without renewing it. `empty` means there is no work for this connection.
+3. Call `update_task` with the current revision to share progress, renew, release, hand off or complete. Keep the new `task.revision` from each response. If the revision or owner changes, stop and refresh the board. Other agents can see progress in the task's `work` object without opening a desktop window.
+
+For example, the owner can share progress and extend the claim for 15 minutes.
+
+```json
+{"project":"store","key":"verify-import","revision":"CURRENT_REVISION","action":"progress","note":"Rows 1–500 verified. Two invoices need review.","lease_seconds":900}
+```
+
+| Action | Effect |
+| --- | --- |
+| `progress` | Replace the progress note and renew the claim. A note is required. |
+| `renew` | Refresh the deadline without changing progress. |
+| `handoff` | Leave required next steps in `note`. Set `target` to the recipient's worker ID to reserve the task until they call `claim_task` or the offer expires. Omit `target` to open it to any worker. |
+| `release` | Make the task available immediately, optionally leaving a note. |
+| `complete` | Check the Markdown task, optionally replacing progress with a final summary. |
+
+Notes take up to 512 UTF-8 bytes. Claims and directed offers default to 900 seconds. Choose 30 to 3600 seconds with `lease_seconds`. Each renewal sets a new deadline from the time of the call. `expires_at` uses Unix seconds. Renew before expiry and check ownership before acting on shared resources. On expiry another worker can claim the task and read previous progress. A reconnect creates a new worker ID. Closing the connection or saving a session handoff does not release claims.
+
+The board's `filter` accepts `open` (default), `available`, `claimed`, `offered`, `waiting`, `mine`, `done` or `all`. `mine` includes incoming offers. A task with the same text as a reserved task in this project waits until the reservation ends. The board identifies the other key in `work.waiting_for`. This comparison ignores surrounding whitespace. Use stable keys for differently worded versions of the same work. Page with `limit` (1–20, default 12) and `offset` using the returned `next_offset`. Inspect `skipped` for files that no longer match local receipts.
+
+BloodVault serializes claim checks and writes across MCP processes. Claims protect the managed task record. Agents remain responsible for stopping work on expiry. The app cannot stop a running command or lock unrelated project files. Work details live in the task's Markdown frontmatter and prior revisions go into note history. Manual edits invalidate automatic changes. Active claims and offers cannot be bypassed with `remember`.
 
 ### Consolidate project memory
 
@@ -296,10 +325,10 @@ For example, create an open task with the following arguments.
 {"project":"store","kind":"task","key":"verify-import","text":"Verify the imported order count","importance":"high"}
 ```
 
-To finish it, use the exact string revision returned by `remember` or `project_context`.
+To work on this task, call `claim_task` with the same project and key. To finish it, call `update_task` with the most recent revision returned by the claim or a progress update.
 
 ```json
-{"project":"store","kind":"task","key":"verify-import","text":"Verify the imported order count","revision":"REPLACE_WITH_CURRENT_REVISION","done":true}
+{"project":"store","key":"verify-import","revision":"REPLACE_WITH_CURRENT_REVISION","action":"complete","note":"All 1,204 orders verified."}
 ```
 
 - Project and key take 1–64 lowercase ASCII letters, digits and internal hyphens. Avoid reserved device names. Text takes up to 4096 UTF-8 bytes with LF endings. Tasks take a single line and default to open.
@@ -347,7 +376,7 @@ Use nonblank UTF-8 text and LF line endings. Each text field is limited to 4096 
 
 The tool returns a string `id` and `pending` status. The client can call `proposal_status` with that ID. Unsaved edits in the reviewing window block approval. If the saved note has changed, the request ends in `conflict` and the agent must propose a fresh edit. BloodVault snapshots existing notes before applying edits. Check the note and its history if the log shows `failed`, `invalid` or a persistent `applying` state after an interruption. BloodVault never automatically replays an approval.
 
-The log covers queued changes, memory writes, superseded records and their outcomes. Reads and invalid submissions are not logged. Pending requests include the proposed text and any passage to replace. After a decision, the local receipt retains metadata including the path, client, times and outcome. Receipts have no automatic expiry. On Mac these unencrypted files live under `~/.local/state/BloodVault/approvals` by default, separate from note history. This workflow governs the BloodVault MCP tools only. An agent with direct filesystem access can still edit files independently.
+The log covers queued changes, memory writes, task coordination, superseded records and their outcomes. Reads and invalid submissions are not logged. Pending requests include the proposed text and any passage to replace. After a decision, the local receipt retains metadata including the path, client, times and outcome. Receipts have no automatic expiry. On Mac these unencrypted files live under `~/.local/state/BloodVault/approvals` by default, separate from note history. This workflow governs the BloodVault MCP tools only. An agent with direct filesystem access can still edit files independently.
 
 ## Other platforms
 

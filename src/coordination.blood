@@ -1,0 +1,256 @@
+/// Workers are MCP connections. Their IDs route handoffs locally, and
+/// client-supplied names never grant ownership.
+namespace vault.agent
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Work {
+    state: str = "available"
+    owner: str = ""
+    target: str = ""
+    waiting_for: str = ""
+    expires_at: u64 = 0
+    progress: str = ""
+    handoff: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BoardQuery {
+    project: str
+    filter: str = "open"
+    limit: u64 = 12
+    offset: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Board {
+    worker_id: str
+    items: Vec<Entry> = []
+    total: u64 = 0
+    next_offset: Option<u64> = .None
+    skipped: u64 = 0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Claim {
+    project: str
+    key: str = ""
+    revision: str = ""
+    lease_seconds: u64 = 900
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TaskUpdate {
+    project: str
+    key: str
+    revision: str
+    action: str
+    note: str = ""
+    target: str = ""
+    lease_seconds: u64 = 900
+}
+
+@derive(std.Json)
+priv struct TaskResult { worker_id: str, status: str, task: Option<Entry> = .None }
+
+priv fn seconds() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1000000000).to_u64()
+}
+
+priv fn available(w: Work) -> Work {
+    Work { progress: w.progress.clone(), handoff: w.handoff.clone() }
+}
+
+/// Expiration is evaluated on every read, without a background service.
+priv fn effective(w: Work, now: u64) -> Work {
+    if (w.state == "claimed" || w.state == "offered") && w.expires_at <= now { return available(w) }
+    w.clone()
+}
+
+priv fn task_work(e: Entry) -> Work {
+    e.work.clone() ?? Work { state: if e.done { "done" } else { "available" } }
+}
+
+/// Separate keys can intentionally repeat a task. Defer identical work
+/// only while another key in this project has a live claim or offer.
+/// Waiting is derived for the board and is never persisted in the note.
+priv fn defer_duplicates(mut rows: Vec<Entry>) {
+    let busy: Map<str, str> = Map.new()
+    for row in rows {
+        if row.kind != "task" || row.done { continue }
+        if row.work is .Some(w) && (w.state == "claimed" || w.state == "offered") {
+            busy.insert(row.text.trim().clone(), row.key.clone())
+        }
+    }
+    for i in 0..rows.len() {
+        if rows[i].kind != "task" || rows[i].done { continue }
+        let w = task_work(rows[i])
+        if w.state != "available" { continue }
+        if busy.lookup(rows[i].text.trim()) is .Some(key) {
+            w.state = "waiting"
+            w.waiting_for = key.clone()
+            rows[i].work = .Some(move w)
+        }
+    }
+}
+
+priv fn board(history: str, root: str, worker: str, q: BoardQuery) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    if !slug(q.project) || q.limit == 0 || q.limit > 20 { return .error("Use one project and limit 1 to 20") }
+    match q.filter {
+        "available" | "mine" | "open" | "claimed" | "offered" | "waiting" | "done" | "all" => ()
+        _ => return .error("Invalid task filter")
+    }
+    let dir = vault.approvals.location(history, root) catch { _ => return .error("Memory state unavailable") }
+    let rows: Vec<Entry> = []
+    let out = Board { worker_id: worker.clone() }
+    out.skipped = collect(root, dir, ContextQuery { project: q.project.clone(), kind: "task", include_done: true }, mut rows) catch {
+        _ => return .error("Could not load tasks")
+    }
+    defer_duplicates(mut rows)
+    rows.sort_by { a,b => task_order(a, b, worker) }
+    for row in rows {
+        let w = task_work(row)
+        let show = match q.filter {
+            "all" => true
+            "open" => !row.done
+            "mine" => w.owner == worker || w.target == worker
+            _ => w.state == q.filter
+        }
+        if !show { continue }
+        if out.total >= q.offset && out.items.len() < q.limit {
+            let task = row.clone()
+            task.work = .Some(move w)
+            out.items.push(move task)
+        }
+        out.total += 1
+    }
+    if out.total > q.offset && out.total - q.offset > q.limit { out.next_offset = .Some(q.offset + q.limit) }
+    mcp.Tool.Result.text(std.json.encode(out))
+}
+
+/// Resume current work first. Prioritize incoming handoffs, then highest
+/// importance and oldest revision, with a deterministic final tie break.
+priv fn bucket(e: Entry, worker: str) -> u64 {
+    if e.done { return 4 }
+    if e.work is .Some(w) {
+        if w.state == "waiting" { return 3 }
+        if w.state == "claimed" { return if w.owner == worker { 0 } else { 3 } }
+        if w.state == "offered" { return if w.target == worker { 1 } else { 3 } }
+    }
+    2
+}
+
+priv fn task_order(a: Entry, b: Entry, worker: str) -> std.Ordering {
+    let group = bucket(a, worker).cmp(bucket(b, worker))
+    if !(group is .Equal) { return group }
+    let priority = vault.memory.priority(b.importance).cmp(vault.memory.priority(a.importance))
+    if !(priority is .Equal) { return priority }
+    if a.revision == b.revision { return a.key.cmp(b.key) }
+    a.revision.cmp(b.revision)
+}
+
+priv fn valid_lease(seconds: u64) -> bool { seconds >= 30 && seconds <= 3600 }
+
+priv fn next_work(w: Work, worker: str, a: TaskUpdate, now: u64) -> Option<Work> {
+    if w.state != "claimed" || w.owner != worker || w.expires_at <= now { return .None }
+    let next = w.clone()
+    match a.action {
+        "renew" | "progress" => {
+            if a.action == "progress" { next.progress = a.note.clone() }
+            next.expires_at = now + a.lease_seconds
+        }
+        "release" | "handoff" | "complete" => {
+            next = available(w)
+            if a.action == "complete" {
+                next.state = "done"
+                next.handoff = ""
+                if !a.note.is_empty() { next.progress = a.note.clone() }
+            } else {
+                if !a.note.is_empty() { next.handoff = a.note.clone() }
+                if !a.target.is_empty() {
+                    next.state = "offered"
+                    next.target = a.target.clone()
+                    next.expires_at = now + a.lease_seconds
+                }
+            }
+        }
+        _ => return .None
+    }
+    .Some(move next)
+}
+
+priv fn valid_update(a: TaskUpdate, worker: str) -> bool {
+    if !slug(a.project) || !slug(a.key) || a.revision.is_empty() || !valid_lease(a.lease_seconds) { return false }
+    if a.note.len() > 512 || !vault.approvals.safe(a.note) || (!a.note.is_empty() && a.note.trim().is_empty()) { return false }
+    if !a.target.is_empty() && (a.action != "handoff" || !slug(a.target) || a.target == worker) { return false }
+    match a.action {
+        "renew" => a.note.is_empty()
+        "progress" | "handoff" => !a.note.is_empty()
+        "complete" | "release" => true
+        _ => false
+    }
+}
+
+/// Resolve a task and verify its current saved bytes inside the same lock
+/// used by remember. Only a task note can be modified through this route.
+priv fn coordinate(history: str, root: str, client: str, worker: str, claim: Claim, update: Option<TaskUpdate>) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    if !slug(claim.project) || (!claim.key.is_empty() && !slug(claim.key)) || (claim.key.is_empty() && !claim.revision.is_empty()) || !valid_lease(claim.lease_seconds) {
+        return .error("Use one project, optional key and revision, and a lease of 30 to 3600 seconds")
+    }
+    if update is .Some(a) && !valid_update(a, worker) { return .error("Invalid task update. Progress and handoff need a note of up to 512 UTF-8 bytes") }
+    try {
+        let dir = vault.approvals.location(history, root)?
+        let fd = lock_writer(dir)?
+        defer std.sys.close_quiet(move fd)
+        let key = claim.key.clone()
+        if update.is_none() {
+            let rows: Vec<Entry> = []
+            let skipped = collect(root, dir, ContextQuery { project: claim.project.clone(), kind: "task" }, mut rows)?
+            defer_duplicates(mut rows)
+            if key.is_empty() {
+                rows.sort_by { a,b => task_order(a, b, worker) }
+                if rows.is_empty() || bucket(rows[0], worker) >= 3 {
+                    if skipped > 0 { return .error("No claimable task. Check skipped records on task_board") }
+                    return mcp.Tool.Result.text(std.json.encode(TaskResult { worker_id: worker.clone(), status: "empty" }))
+                }
+                key = rows[0].key.clone()
+            } else {
+                for row in rows {
+                    if row.key == key && row.work is .Some(w) && w.state == "waiting" {
+                        return .error("Identical work is reserved. Check task_board")
+                    }
+                }
+            }
+        }
+        let path = "Agent Memory/${claim.project}/task/$key.md"
+        let old = vault.disk.watched(root, path) ?? return .error("Task unavailable")
+        if old.bom || old.crlf || old.read_only { return .error("Task is no longer managed") }
+        let current = entry(dir, path, old.text) ?? return .error("Unverified or externally changed task")
+        if current.done || current.superseded { return .error("Task is closed") }
+        let w = task_work(current)
+        let now = seconds()
+        let action = "claim"
+        let next = Work {}
+        if update is .Some(a) {
+            if current.revision != a.revision { return .error("Stale task revision. Refresh task_board") }
+            next = next_work(w, worker, a, now) ?? return .error("No active claim for this connection. Refresh task_board")
+            action = a.action.clone()
+        } else {
+            if w.state == "claimed" && w.owner == worker {
+                return mcp.Tool.Result.text(std.json.encode(TaskResult { worker_id: worker.clone(), status: "held", task: .Some(current.clone()) }))
+            }
+            if w.state == "claimed" || (w.state == "offered" && w.target != worker) { return .error("Task is reserved by another worker") }
+            if !claim.revision.is_empty() && claim.revision != current.revision { return .error("Stale task revision. Refresh task_board") }
+            next = available(w)
+            next.state = "claimed"
+            next.owner = worker.clone()
+            next.expires_at = now + claim.lease_seconds
+        }
+        let write = MemoryWrite { project: current.project.clone(), kind: "task", key: current.key.clone(),
+            text: current.text.clone(), done: next.state == "done", importance: current.importance.clone() }
+        publish(history, root, dir, client, write, .Some(old.stamp), "task-$action", .Some(move next), worker)?
+    } catch { _ => .error("Could not confirm task change. Refresh task_board and check activity") }
+}

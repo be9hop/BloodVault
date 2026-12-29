@@ -10,6 +10,7 @@ pub struct Source {
     pub revision: str
     pub updated: str
     pub importance: str
+    pub task_state: str = ""
     pub done: bool
 }
 

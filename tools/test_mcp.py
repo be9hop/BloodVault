@@ -305,6 +305,154 @@ def ranking_checks(call, binary, vault, base, env, state):
                    if f.is_file() and not f.is_symlink())
 
 
+def coordination_checks(binary, base):
+    """Use independent MCP connections with identical client names."""
+    vault = base / "Coordination"
+    vault.mkdir()
+    state = base / "state"
+    env = dict(os.environ, HOME=str(base), XDG_STATE_HOME=str(state), LOCALAPPDATA=str(state))
+    workers = []
+
+    def connect():
+        proc = subprocess.Popen([binary, "--mcp-agent", vault], env=env, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, text=True, encoding="utf8")
+        timeout = threading.Timer(30, proc.kill)
+        timeout.start()
+        workers.append((proc, timeout))
+        serial = 0
+
+        def request(method, params, notify=False):
+            nonlocal serial
+            serial += 1
+            packet = dict(jsonrpc="2.0", method=method, params=params)
+            if not notify:
+                packet["id"] = serial
+            proc.stdin.write(json.dumps(packet) + "\n")
+            proc.stdin.flush()
+            if not notify:
+                reply = json.loads(proc.stdout.readline())
+                assert reply["id"] == serial and "result" in reply, reply
+                return reply["result"]
+
+        request("initialize", dict(protocolVersion="2025-11-25", capabilities={},
+                                   clientInfo=dict(name="same-client", version="1")))
+        request("notifications/initialized", {}, notify=True)
+
+        def call(name, error=False, **args):
+            if name not in ("get_tasks", "read_note"):
+                args.setdefault("project", "store")
+            result = request("tools/call", dict(name=name, arguments=args))
+            text = result["content"][0]["text"]
+            if error is not None:
+                assert result.get("isError", False) == error, result
+            if result.get("isError"):
+                return text
+            return json.loads(text) if name != "read_note" else text
+
+        return call
+
+    try:
+        a, b = connect(), connect()
+        ids = {w: w("task_board")["worker_id"] for w in (a, b)}
+        assert ids[a] != ids[b]
+        assert a("start_session")["worker_id"] == ids[a]
+        assert not state.exists()
+        for args in [dict(project="../store"), dict(key="../ship"), dict(lease_seconds=0),
+                     dict(lease_seconds=3601), dict(revision="123"), dict(owner=ids[a])]:
+            a("claim_task", error=True, **args)
+        for args in [dict(filter="bogus"), dict(limit=0), dict(limit=21)]:
+            a("task_board", error=True, **args)
+        initial = a("remember", key="ship", kind="task", text="Deliver invoices", importance="high")
+        assert b("task_board", filter="available")["total"] == 1
+        gate = threading.Barrier(2, timeout=5)
+
+        def compete(w):
+            gate.wait()
+            return w("claim_task", key="ship", revision=initial["revision"], error=None)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(compete, (a, b)))
+        assert sum(isinstance(r, dict) for r in results) == 1, results
+        winner = 0 if isinstance(results[0], dict) else 1
+        owner, peer = (a, b) if winner == 0 else (b, a)
+        assert "reserved" in results[1 - winner]
+        task = results[winner]["task"]
+        assert task["work"]["owner"] == ids[owner] and task["importance"] == "high"
+        assert owner("claim_task")["task"] == task
+        assert peer("claim_task")["status"] == "empty"
+        assert peer("task_board", filter="mine")["total"] == 0
+        assert peer("task_board", project="other")["total"] == 0
+        assert peer("project_context", kind="task")["items"] == [task]
+        for action in ("progress", "renew", "release", "complete", "handoff"):
+            opts = {"note": "Take over"} if action in ("progress", "handoff") else {}
+            peer("update_task", key="ship", action=action, revision=task["revision"], error=True, **opts)
+        for w in owner, peer:
+            w("remember", key="ship", kind="task", text=task["text"], revision=task["revision"], done=True, error=True)
+        for opts in [dict(action="progress"), dict(action="handoff", note=" "), dict(action="unknown"),
+                     dict(action="progress", note="é" * 257), dict(action="release", target=ids[peer]),
+                     dict(action="handoff", note="Try", target=ids[owner])]:
+            owner("update_task", key="ship", revision=task["revision"], error=True, **opts)
+        note = 'Imported 5 invoices\nNext batch "B" 📝'
+        progress = owner("update_task", key="ship", action="progress", revision=task["revision"],
+                         note=note, lease_seconds=1800)["task"]
+        assert progress["work"]["expires_at"] > task["work"]["expires_at"]
+        assert peer("start_session")["tasks"][0]["work"]["progress"] == note
+        recalled, = peer("recall_memories", project_only=True, query="Deliver invoices")["items"]
+        assert recalled["memory"]["task_state"] == "claimed"
+        assert peer("read_note", path=task["path"]).splitlines()[recalled["line"] - 1] == recalled["text"]
+        owner("update_task", key="ship", action="complete", revision=task["revision"], error=True)
+        renewed = owner("update_task", key="ship", action="renew", revision=progress["revision"])["task"]
+        assert renewed["work"]["progress"] == note
+        offer = owner("update_task", key="ship", action="handoff", target=ids[peer],
+                      revision=renewed["revision"], note="Check batch B")["task"]
+        assert peer("task_board", filter="mine")["items"] == [offer]
+        owner("claim_task", key="ship", error=True)
+        owner("update_task", key="ship", revision=offer["revision"], action="complete", error=True)
+        assert owner("claim_task")["status"] == "empty"
+        accepted = peer("claim_task")["task"]
+        assert accepted["work"]["handoff"] == "Check batch B" and accepted["work"]["owner"] == ids[peer]
+        done = peer("update_task", key="ship", revision=accepted["revision"], action="complete", note="Verified")["task"]
+        assert done["done"] and done["work"]["state"] == "done"
+        assert not a("get_tasks")["items"] and not b("task_board")["items"]
+        assert a("task_board", filter="done")["items"] == [done]
+        assert "- [x] Deliver invoices" in a("read_note", path=done["path"])
+        a("claim_task", key="ship", error=True)
+        assert list(state.rglob("*.snap"))
+        records = [json.loads(f.read_text()) for f in state.glob("BloodVault/approvals/*/*.json")]
+        assert len(records) == 7 and all(r["status"] == "applied" for r in records)
+        assert {r["action"] for r in records} >= {"task-claim", "task-progress", "task-handoff", "task-complete"}
+        assert all(not r["text"] and not r["before"] for r in records)
+        for key, importance in [("small", "low"), ("big", "high")]:
+            a("remember", kind="task", key=key, text=key, importance=importance)
+        assert a("task_board", limit=1)["next_offset"] == 1
+        assert a("task_board", offset=1)["items"][0]["key"] == "small"
+        big = a("claim_task")["task"]
+        small = b("claim_task")["task"]
+        assert (big["key"], small["key"]) == ("big", "small")
+        a("update_task", key="big", revision=big["revision"], action="release", note="Paused")
+        b("claim_task", key="big", revision=big["revision"], error=True)
+        assert b("claim_task", key="big")["task"]["work"]["handoff"] == "Paused"
+        b("remember", kind="task", key="repeat", text=" small ")
+        assert a("task_board", filter="waiting")["items"][0]["work"]["waiting_for"] == "small"
+        assert a("claim_task")["status"] == "empty"
+        a("claim_task", key="repeat", error=True)
+        b("update_task", key="small", revision=small["revision"], action="handoff", note="Available")
+        retry = a("claim_task", key="repeat")["task"]
+        a("update_task", key="repeat", revision=retry["revision"], action="complete")
+        small = b("claim_task", key="small")["task"]
+        assert small["work"]["handoff"] == "Available"
+        path = vault / small["path"]
+        path.write_text("Manual edit\n")
+        b("update_task", key="small", action="complete", revision=small["revision"], error=True)
+        assert a("task_board")["skipped"] == 1 and path.read_text() == "Manual edit\n"
+    finally:
+        for proc, timeout in workers:
+            timeout.cancel()
+            if proc.poll() is None:
+                proc.stdin.close()
+                proc.wait(timeout=5)
+
+
 def verify(binary, base, mode):
     proposals = mode != "--mcp"
     automatic = mode == "--mcp-agent"
@@ -357,12 +505,13 @@ def verify(binary, base, mode):
         if automatic:
             assert "project_context" in init["instructions"] and "remember" in init["instructions"]
             names |= {"project_context", "remember", "start_session", "end_session",
+                      "task_board", "claim_task", "update_task",
                       "consolidate_memories", "supersede_memory"}
         if proposals:
             names |= {"propose_change", "proposal_status"}
         assert {t["name"] for t in tools} == names
         for t in tools:
-            assert t["annotations"]["readOnlyHint"] == (t["name"] not in ("propose_change", "remember", "end_session", "consolidate_memories", "supersede_memory"))
+            assert t["annotations"]["readOnlyHint"] == (t["name"] not in ("propose_change", "remember", "claim_task", "update_task", "end_session", "consolidate_memories", "supersede_memory"))
         # A client can try to call an unadvertised tool directly.
         for forbidden in ["approve_change", "write_note", "reject_change"]:
             request("tools/call", {"name": forbidden, "arguments": {}}, refused=True)
@@ -371,7 +520,7 @@ def verify(binary, base, mode):
             session_checks(call, binary, vault, env, base, state)
             ranking_checks(call, binary, vault, base, env, state)
         else:
-            for name in ["start_session", "end_session", "consolidate_memories", "supersede_memory"]:
+            for name in ["task_board", "claim_task", "update_task", "start_session", "end_session", "consolidate_memories", "supersede_memory"]:
                 request("tools/call", {"name": name, "arguments": {"project": "shop"}}, refused=True)
             request("tools/call", {"name":"remember", "arguments":{
                 "project":"demo", "key":"test", "kind":"fact", "text":"Denied"}}, refused=True)
@@ -448,7 +597,7 @@ def verify(binary, base, mode):
         vault.mkdir()
         (vault / "Home.md").write_text("different vault")
         if automatic:
-            for name in ["start_session", "end_session", "consolidate_memories"]:
+            for name in ["task_board", "claim_task", "update_task", "start_session", "end_session", "consolidate_memories"]:
                 call(name, project="shop", error=True)
         call("read_note", error=True, path="Home.md")
         call("recall_memories", query="Home", error=True)
@@ -468,4 +617,6 @@ if __name__ == "__main__":
     for mode in ["--mcp", "--mcp-propose", "--mcp-agent"]:
         with tempfile.TemporaryDirectory() as tmp:
             verify(Path(sys.argv[1]).resolve(), Path(tmp), mode)
+    with tempfile.TemporaryDirectory() as tmp:
+        coordination_checks(Path(sys.argv[1]).resolve(), Path(tmp))
     print("MCP checks passed")

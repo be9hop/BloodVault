@@ -17,6 +17,7 @@ priv struct Finish {
 @derive(std.Json)
 priv struct Brief {
     project: str
+    worker_id: str = ""
     handoff: Option<Entry> = .None
     checkpoint: Option<Entry> = .None
     tasks: Vec<Entry> = []
@@ -47,29 +48,39 @@ priv fn focused(rows: Vec<Entry>, project: str, query: str) -> vault.memory.Resu
     for e in rows {
         let a = MemoryWrite { project: e.project.clone(), key: e.key.clone(), kind: e.kind.clone(), text: e.text.clone(),
             done: e.done, importance: e.importance.clone() }
-        notes.push(vault.index.Note.new(e.path, document(a, e.revision)))
+        notes.push(vault.index.Note.new(e.path, document(a, e.revision, e.work)))
         scope.sources.insert(e.path.clone(), source_info(e))
     }
     vault.memory.recall(vault.index.build(move notes, []), query, "", 5, true, scope)
 }
 
-priv fn briefing(history: str, root: str, project: str, query: str = "") -> Brief needs { std.sys.Fs, std.sys.Clock, vault.memory.Model } fails { std.sys.IoError } {
+priv fn briefing(history: str, root: str, project: str, query: str = "", worker: str = "") -> Brief needs { std.sys.Fs, std.sys.Clock, vault.memory.Model } fails { std.sys.IoError } {
     let dir = vault.approvals.location(history, root)?
     let rows: Vec<Entry> = []
-    let out = Brief { project: project.clone() }
+    let out = Brief { project: project.clone(), worker_id: worker.clone() }
     out.skipped = collect(root, dir, ContextQuery { project: project.clone() }, mut rows)?
     rows.sort_by { a,b => b.revision.cmp(a.revision) }
     let issues = inspect(rows)
     out.finding_count = issues.len()
     for i in 0..std.num.min(3u64, issues.len()) { out.findings.push(issues[i].clone()) }
     if !query.is_empty() { out.relevant = .Some(focused(rows, project, query)) }
-    rows.sort_by { a,b => by_importance(a, b) }
+    defer_duplicates(mut rows)
+    rows.sort_by { a,b =>
+        if a.kind == "task" && b.kind == "task" { task_order(a, b, worker) }
+        else if a.kind == "task" { std.Ordering.Less }
+        else if b.kind == "task" { std.Ordering.Greater }
+        else { by_importance(a, b) }
+    }
     for e in rows {
         if e.kind == "handoff" && e.key == "latest" { out.handoff = .Some(e.clone()) }
         else if e.kind == "handoff" && e.key == "auto-checkpoint" { out.checkpoint = .Some(e.clone()) }
         else if e.kind == "task" {
             out.open_tasks += 1
-            if out.tasks.len() < 5 { out.tasks.push(clip(e, 300, mut out.truncated)) }
+            if out.tasks.len() < 5 {
+                let task = clip(e, 300, mut out.truncated)
+                task.work = .Some(task_work(e))
+                out.tasks.push(move task)
+            }
             else { out.truncated = true }
         } else if out.recent.len() < 5 { out.recent.push(clip(e, 400, mut out.truncated)) }
         else { out.truncated = true }
